@@ -1,0 +1,2 @@
+# The Host loads only optional .env with Node-compatible parsing.
+env = false

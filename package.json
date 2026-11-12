@@ -3,16 +3,24 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.0.0" },
+  "engines": {
+    "bun": "1.4.4"
+  },
+  "packageManager": "bun@1.4.4",
   "scripts": {
-    "chat:resume:llama": "node --env-file-if-exists=.env src/chat.mjs",
-    "test": "node --test test/application.test.mjs test/terminal.test.mjs",
-    "test:acceptance": "node --env-file-if-exists=.env --test --test-concurrency=1 test/acceptance.test.mjs"
+    "chat:resume:llama": "bun --no-env-file --no-install src/chat.ts",
+    "typecheck": "bun --no-env-file --no-install ./node_modules/typescript/bin/tsc --noEmit --project tsconfig.json",
+    "test": "bun test --no-env-file --no-install ./test/application.test.ts ./test/terminal.test.ts ./test/runner.test.ts",
+    "test:acceptance": "bun test --no-env-file --no-install ./test/acceptance.test.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.2.0",
     "@earendil-works/pi-ai": "1.2.0",
     "@earendil-works/pi-durable": "1.2.0",
     "@inquirer/input": "5.1.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "6.0.3"
   }
 }

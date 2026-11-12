@@ -3,19 +3,29 @@ import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { withCancel, awaitWithContext } from '@earendil-works/chord/context';
+import type { Context } from '@earendil-works/chord';
+import type { TaskId } from '@earendil-works/pi-durable';
+import type { Application, Answer, Client, View } from './application.ts';
+
+export type TerminalStreams = {
+  input: NodeJS.ReadableStream & { isTTY?: boolean };
+  output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
+};
+type Segment = { thinking: string; text: string; tools: Map<string, string>; finalId?: Answer['entryId'] };
 
 // Pending I/O keeps only this guard after Terminal releases its application/display state.
-function outputWriter(output, notify) {
+function outputWriter(output: TerminalStreams['output'], notify: ((error: unknown) => void) | undefined) {
   let pending = 0;
   let released = false;
-  const onError = error => notify?.(error);
+  const onError = (error: unknown) => notify?.(error);
   output.on('error', onError);
-  function write(text, callback) {
+  function write(text: string | Uint8Array, callback?: (error?: Error | null) => void) {
     pending++;
-    function written(error) {
+    function written(error?: unknown) {
       if (error) onError(error);
       pending--;
-      callback?.(error);
+      // Keep the original thrown value at the Node callback seam, without replacing its identity.
+      callback?.(error as Error | null | undefined);
       if (released && pending === 0) setImmediate(() => output.removeListener('error', onError));
     }
     try { output.write(text, written); }
@@ -26,7 +36,7 @@ function outputWriter(output, notify) {
     promptOutput() {
       // Inquirer ends its destination, so each prompt owns a fresh forwarding stream.
       const stream = new Writable({ write(chunk, _encoding, callback) { write(chunk, callback); } });
-      for (const key of ['isTTY', 'columns', 'rows']) {
+      for (const key of ['isTTY', 'columns', 'rows'] as const) {
         Object.defineProperty(stream, key, { get: () => output[key] });
       }
       stream.on('error', onError);
@@ -45,57 +55,54 @@ function outputWriter(output, notify) {
 
 /**
  * The only Client. It receives no native Storage or Harness handles.
- * @param {import('./application.mjs').Application} application
- * @param {{input: NodeJS.ReadableStream, output: NodeJS.WritableStream}} streams
- * @param {import('@earendil-works/chord').Context} context
  */
-export async function runTerminal(application, { input, output }, context) {
+export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context): Promise<void> {
   const local = withCancel(context);
-  const signal = local.context.abortSignal;
-  const segments = new Map();
+  const signal = local.context.abortSignal!;
+  const segments = new Map<TaskId, Segment>();
   let completedId = 0;
-  let currentTask;
+  let currentTask: TaskId | undefined;
   let ownWait = false;
   let lineOpen = false;
-  let label;
-  let ready = Promise.withResolvers();
+  let label: string | undefined;
+  let ready = Promise.withResolvers<void>();
   let readyResolved = false;
   void ready.promise.catch(() => {});
-  let attachment;
-  let clientFailure;
-  let outputFailure;
-  let primary;
-  let reader;
-  const cleanupErrors = [];
+  let attachment: Client | undefined;
+  let clientFailure: unknown;
+  let outputFailure: unknown;
+  let primary: unknown;
+  let reader: ReturnType<typeof createInterface> | undefined;
+  const cleanupErrors: unknown[] = [];
   const writer = outputWriter(output, failOutput);
-  function failOutput(error) {
+  function failOutput(error: unknown) {
     outputFailure ??= error;
     local.cancel(error);
   }
-  function write(text) {
+  function write(text: string) {
     if (outputFailure) throw outputFailure;
     writer.write(text);
   }
   const color = process.env.NO_COLOR === undefined && process.env.FORCE_COLOR !== '0' &&
     (process.env.FORCE_COLOR !== undefined || (output.isTTY && process.env.TERM !== 'dumb'));
-  const prefix = (name) => color ? `\x1b[36m${name}>\x1b[0m ` : `${name}> `;
+  const prefix = (name: string) => color ? `\x1b[36m${name}>\x1b[0m ` : `${name}> `;
   function newLine() {
     if (lineOpen && !outputFailure) write('\n');
     lineOpen = false;
     label = undefined;
   }
-  function print(name, text) {
+  function print(name: string, text: string) {
     if (!text) return;
     if (label !== name) { newLine(); write(prefix(name)); label = name; }
     write(text);
     lineOpen = !text.endsWith('\n');
     if (!lineOpen) label = undefined;
   }
-  function segment(taskId) {
+  function segment(taskId: TaskId): Segment {
     if (!segments.has(taskId)) segments.set(taskId, { thinking: '', text: '', tools: new Map() });
-    return segments.get(taskId);
+    return segments.get(taskId)!;
   }
-  function replaceAware(state, name, key, value) {
+  function replaceAware(state: Segment, name: string, key: 'thinking' | 'text', value: string) {
     const old = state[key];
     if (value === old) return;
     if (!value.startsWith(old)) newLine();
@@ -107,7 +114,7 @@ export async function runTerminal(application, { input, output }, context) {
       for (const task of segments.keys()) if (task !== currentTask) segments.delete(task);
     }
   }
-  function final(answer, ownResult = false) {
+  function final(answer: Answer | undefined, ownResult = false) {
     if (!answer || (!ownResult && answer.entryId <= completedId)) return;
     const state = segment(answer.taskId);
     if (state.finalId === answer.entryId) return;
@@ -119,7 +126,7 @@ export async function runTerminal(application, { input, output }, context) {
     newLine();
     prune();
   }
-  function render(view) {
+  function render(view: View) {
     if (view.response && currentTask !== view.response.taskId) newLine();
     if (view.response) {
       currentTask = view.response.taskId;
@@ -151,7 +158,7 @@ export async function runTerminal(application, { input, output }, context) {
       readyResolved = true;
       ready.resolve();
     } else if (readyResolved) {
-      ready = Promise.withResolvers();
+      ready = Promise.withResolvers<void>();
       readyResolved = false;
       void ready.promise.catch(() => {});
     }
@@ -174,11 +181,11 @@ export async function runTerminal(application, { input, output }, context) {
       newLine();
       let text;
       if (input.isTTY) {
-        text = await inputPrompt({ message: 'you>', theme: { prefix: '', style: { message: value => value } } },
+        text = await inputPrompt({ message: 'you>', theme: { prefix: '', style: { message: (value: string) => value } } },
           { input, output: writer.promptOutput(), signal });
       } else {
         write(prefix('you'));
-        const line = await awaitWithContext(lines.next(), local.context);
+        const line = await awaitWithContext(lines!.next(), local.context);
         if (line.done) { write('\n'); break; }
         text = line.value;
         write(`${text}\n`);
@@ -186,7 +193,7 @@ export async function runTerminal(application, { input, output }, context) {
       text = text.trim();
       if (text === '/quit') break;
       if (!text) continue;
-      ready = Promise.withResolvers();
+      ready = Promise.withResolvers<void>();
       readyResolved = false;
       // Attach a handler immediately: a problem view can arrive before the foreground wait completes.
       void ready.promise.catch(() => {});
@@ -199,7 +206,8 @@ export async function runTerminal(application, { input, output }, context) {
     }
   } catch (error) {
     primary = clientFailure ?? (signal.aborted ? undefined : error);
-    if (outputFailure && error !== outputFailure && error?.cause !== outputFailure) primary ??= error;
+    if (outputFailure && error !== outputFailure &&
+        !(error !== null && (typeof error === 'object' || typeof error === 'function') && 'cause' in error && error.cause === outputFailure)) primary ??= error;
   } finally {
     local.cancel();
     try { reader?.close(); } catch (error) { cleanupErrors.push(error); }

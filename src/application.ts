@@ -3,30 +3,49 @@ import { withCancel, withAbortSignal, withoutAbortSignal } from '@earendil-works
 import { Harness, AgentDoc, AssistantEntry, ConversationBusy } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 
-/** @typedef {import('@earendil-works/chord').Context} Context */
-/** @typedef {{entryId: number, taskId: number, text: string}} Answer */
-/** @typedef {{text: string, requestId: string, whenBusy?: 'followUp'|'steer'|'reject'}} Input */
-/** @typedef {{receipt: import('@earendil-works/pi-durable').SettledSubmissionRecord, answer?: Answer}} Result */
-/** @typedef {{conversationId: number, closed: Promise<{reason: 'detached'|'observer_failed'|'host_closed'|'failed', error?: Error}>,
- * submit(input: Input, context: Context): Promise<Result>, detach(): Promise<void>}} Attachment */
-/** @typedef {{defaultConversationId: number,
- * attach(id: number, observe: (view: View) => void, context: Context): Promise<Attachment>,
- * close(context: Context): Promise<void>}} Application */
-/** @typedef {{initial: boolean, revision: number, pending: boolean,
- * response?: {taskId: number, thinking: string, text: string, tools: readonly object[]},
- * completed?: Answer, problem?: {code: string, message: string}}} View */
+import type { Context } from '@earendil-works/chord';
+import type { AssistantMessage, Models } from '@earendil-works/pi-ai';
+import type { AgentChange, Registry, Storage, InputSubmissionDraft, SettledSubmissionRecord,
+  ConversationId, EntryId, TaskId, SubmissionId, ToolSlot, ConversationView, ConversationWatch,
+  Conversation, LiveState, InboxState, EntryRecord, HarnessInspection, Cursor, Submission, SubmissionRecord,
+} from '@earendil-works/pi-durable';
 
-function failure(code, message, cause, details = {}) {
+export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange };
+export type Input = { text: string; requestId: string } & Pick<InputSubmissionDraft, 'whenBusy'>;
+export type Answer = { entryId: EntryId; taskId: TaskId; text: string };
+export type Result = { receipt: SettledSubmissionRecord; answer?: Answer };
+export type ToolActivity = { key: string; name: string; state: ToolSlot['status']; output: string };
+export type View = {
+  initial: boolean; revision: number; pending: boolean;
+  response?: { taskId: TaskId; thinking: string; text: string; tools: readonly ToolActivity[] };
+  completed?: Answer; problem?: { code: string; message: string };
+};
+export type ClientEnd = { reason: 'detached' | 'observer_failed' | 'host_closed' | 'failed'; error?: unknown };
+export interface Client {
+  readonly conversationId: ConversationId; readonly closed: Promise<ClientEnd>;
+  submit(input: Input, context: Context): Promise<Result>;
+  detach(): Promise<void>;
+}
+export interface Application {
+  readonly defaultConversationId: ConversationId;
+  attach(id: ConversationId, observe: (view: View) => void, context: Context): Promise<Client>;
+  close(context: Context): Promise<void>;
+}
+type InternalClient = { end(reason: ClientEnd['reason'], error?: unknown): Promise<void>; report(problem: NonNullable<View['problem']>): void };
+function errorCode(error: unknown) {
+  return error !== null && (typeof error === 'object' || typeof error === 'function') && 'code' in error ? error.code : undefined;
+}
+function failure(code: string, message: string, cause?: unknown, details: {requestId?: string; submissionId?: SubmissionId} = {}) {
   return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...details });
 }
-function combined(errors, message) {
+function combined(errors: unknown[], message: string) {
   if (errors.length === 1) return errors[0];
   return new AggregateError(errors, message);
 }
-function textOf(message) {
+function textOf(message: Pick<AssistantMessage, 'content'> | undefined) {
   return (message?.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('');
 }
-function answerOf(entry) {
+function answerOf(entry: EntryRecord | undefined): Answer {
   const message = entry?.model?.find(message => message.role === 'assistant');
   if (!AssistantEntry.is(entry) || !entry.byTaskId || !message) {
     throw failure('ReconciliationFailed', 'The saved answer or its native task attribution is missing.');
@@ -36,22 +55,17 @@ function answerOf(entry) {
 
 /**
  * Transfer Storage ownership, including on failed open. Models and Registry stay host-owned.
- * @param {{models: import('@earendil-works/pi-ai').Models,
- * registry: import('@earendil-works/pi-durable').Registry,
- * storage: import('@earendil-works/pi-durable').Storage,
- * agent: import('@earendil-works/pi-durable').AgentChange}} configuration
- * @param {Context} context Borrowed host context, never a Client prompt context.
- * @returns {Promise<Application>}
+ * The host Context is borrowed, never a Client prompt context.
  */
-export async function openApplication({ models, registry, storage, agent }, context) {
+export async function openApplication({ models, registry, storage, agent }: ApplicationOptions, context: Context): Promise<Application> {
   const cleanup = withoutAbortSignal(context);
-  const environments = new Map();
-  let harness;
+  const environments = new Map<string | undefined, NodeExecutionEnv>();
+  let harness: Harness | undefined;
   try {
     harness = await Harness.open(storage, {
       models, registry,
       env: ({ cwd }) => {
-        if (!environments.has(cwd)) environments.set(cwd, new NodeExecutionEnv({ cwd }));
+        if (!environments.has(cwd)) environments.set(cwd, new NodeExecutionEnv({ cwd: cwd! }));
         return environments.get(cwd);
       },
     }, context);
@@ -93,15 +107,16 @@ export async function openApplication({ models, registry, storage, agent }, cont
   }
 }
 
-function createApplication(harness, defaultConversationId, storage, environments, initialInspection, cleanup) {
-  const attachments = new Set();
-  const opening = new Set();
-  const recovering = new Set();
+function createApplication(harness: Harness, defaultConversationId: ConversationId, storage: Storage,
+  environments: Map<string | undefined, NodeExecutionEnv>, initialInspection: HarnessInspection, cleanup: Context): Application {
+  const attachments = new Set<InternalClient>();
+  const opening = new Set<Promise<Client>>();
+  const recovering = new Set<Promise<void>>();
   const progress = withCancel(cleanup);
   let sealed = false;
   let started = false;
-  let closing;
-  let fatal;
+  let closing: Promise<void> | undefined;
+  let fatal: unknown;
 
   // Reports alone are not fatal. The native Session/watch termination is authoritative.
   void harness.closed.then(end => {
@@ -121,14 +136,14 @@ function createApplication(harness, defaultConversationId, storage, environments
           if (!submission) throw failure('RecoveryFailed', 'The saved input receipt is missing.');
           const receipt = await submission.wait(progress.context);
           if (receipt.status === 'done') {
-            answerOf(await harness.commit(tx => tx.entry(receipt.answer), progress.context));
+            answerOf(await harness.commit(tx => tx.entry(receipt.answer!), progress.context));
           } else {
             for (const client of attachments) client.report({ code: 'Unanswered', message: `Recovered input ${receipt.id} ended without an answer (${receipt.reason}).` });
           }
         } catch (error) {
           if (!sealed) {
             for (const client of attachments) client.report({
-              code: error?.code === 'ReconciliationFailed' ? error.code : 'RecoveryFailed',
+              code: errorCode(error) === 'ReconciliationFailed' ? 'ReconciliationFailed' : 'RecoveryFailed',
               message: 'Saved work could not be reconciled. No input was resubmitted.',
             });
           }
@@ -139,38 +154,38 @@ function createApplication(harness, defaultConversationId, storage, environments
     }
   }
 
-  async function attach(id, observe, borrowed) {
+  async function attach(id: ConversationId, observe: (view: View) => void, borrowed: Context): Promise<Client> {
     if (sealed || fatal) throw failure('ApplicationClosed', 'The Application is closed.', fatal);
     if (typeof observe !== 'function') throw new TypeError('An observer function is required.');
     const child = withCancel(borrowed);
-    const waits = new Set();
-    const work = new Set();
-    const closed = Promise.withResolvers();
+    const waits = new Set<ReturnType<typeof withCancel>>();
+    const work = new Set<Promise<unknown>>();
+    const closed = Promise.withResolvers<ClientEnd>();
     let active = true;
-    let watch;
-    let lane = Promise.resolve();
-    let ending;
+    let watch: ConversationWatch | undefined;
+    let lane: Promise<unknown> = Promise.resolve();
+    let ending: Promise<void> | undefined;
     let revision = 0;
-    let current;
-    let completed;
+    let current: ConversationView | undefined;
+    let completed: Answer | undefined;
     let startupFloor = 0;
-    let problem;
-    let conversation;
+    let problem: View['problem'];
+    let conversation: Conversation | undefined;
 
-    function enqueue(operation) {
+    function enqueue<T>(operation: () => T | Promise<T>): Promise<T | undefined> {
       const result = lane.then(() => active ? operation() : undefined);
       lane = result.catch(() => {});
       return result;
     }
-    function track(promise) {
+    function track<T>(promise: Promise<T>): Promise<T> {
       work.add(promise);
       void promise.finally(() => work.delete(promise)).catch(() => {});
       return promise;
     }
-    function end(reason, error) {
+    function end(reason: ClientEnd['reason'], error?: unknown): Promise<void> {
       if (ending) return ending;
       active = false; // Seal delivery before cancellation, since native stop does not join callbacks.
-      child.context.abortSignal.removeEventListener('abort', onAbort);
+      child.context.abortSignal!.removeEventListener('abort', onAbort);
       child.cancel();
       for (const wait of waits) wait.cancel();
       const stopped = watch?.stop();
@@ -187,42 +202,43 @@ function createApplication(harness, defaultConversationId, storage, environments
       })();
       return ending;
     }
-    const internal = { end, report(value) {
+    const internal: InternalClient = { end, report(value) {
       if (id !== defaultConversationId) return;
       void enqueue(() => { problem = value; deliver(); }).catch(error => { void end('failed', error); });
     } };
     attachments.add(internal);
     function onAbort() { void end('detached'); }
-    child.context.abortSignal.addEventListener('abort', onAbort, { once: true });
+    child.context.abortSignal!.addEventListener('abort', onAbort, { once: true });
 
     function deliver(initial = false) {
       if (!active) return;
-      const live = current?.docs['pi.live'];
+      // These built-in document kinds are validated and owned by the native Harness.
+      const live = current?.docs['pi.live'] as LiveState | undefined;
       const taskId = live?.run?.taskId;
       const message = live?.generation ? live.generation.message : live?.tools
-        ? current.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId)
+        ? current!.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId)
           ?.model?.find(message => message.role === 'assistant')
         : undefined;
       const response = taskId && (!completed || taskId > completed.taskId) ? {
         taskId,
         thinking: (message?.content ?? [])
-          .filter(part => part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string')
+          .filter((part): part is Extract<typeof part, {type: 'thinking'}> => part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string')
           .map(part => part.thinking).join(''),
         text: textOf(message),
-        tools: [...(live.tools ?? []), ...(live.nestedTools ?? [])].map(slot => ({
+        tools: [...(live?.tools ?? []), ...(live?.nestedTools ?? [])].map(slot => ({
           key: `${slot.taskId ?? taskId}:${slot.callId}`, name: slot.name,
           state: slot.status, output: slot.output ?? '',
         })),
       } : undefined;
       const view = {
         initial, revision: ++revision,
-        pending: !!live?.run || !!current?.docs['pi.inbox']?.items?.length,
+        pending: !!live?.run || !!(current?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
         ...(response ? { response } : {}), ...(completed ? { completed } : {}),
         ...(problem ? { problem } : {}),
       };
       try {
-        const returned = observe(view);
-        if (returned?.then) {
+        const returned: unknown = observe(view);
+        if (returned !== null && (typeof returned === 'object' || typeof returned === 'function') && 'then' in returned && returned.then) {
           void Promise.resolve(returned).catch(() => {});
           throw new TypeError('Observers must be synchronous.');
         }
@@ -232,14 +248,14 @@ function createApplication(harness, defaultConversationId, storage, environments
       }
     }
 
-    async function project(frame, initial) {
+    async function project(frame: ConversationView, initial: boolean) {
       current = frame;
-      const pending = !!frame.docs['pi.live']?.run || !!frame.docs['pi.inbox']?.items?.length;
+      const pending = !!(frame.docs['pi.live'] as LiveState | undefined)?.run || !!(frame.docs['pi.inbox'] as InboxState | undefined)?.items?.length;
       // A handoff can remove the answer from active context. The frame's history cutoff still excludes future answers.
       const through = frame.entries.reduce((last, entry) => Math.max(last, entry.id), 0);
-      let cursor;
-      let candidate;
-      let latestInput;
+      let cursor: Cursor | undefined;
+      let candidate: Extract<SubmissionRecord, {type: 'input'; status: 'done'}> | undefined;
+      let latestInput: Extract<SubmissionRecord, {type: 'input'}> | undefined;
       do {
         const page = await storage.scanSubmissions({ conversationId: id }, 256, cursor, child.context);
         for (const receipt of page.items) {
@@ -267,7 +283,7 @@ function createApplication(harness, defaultConversationId, storage, environments
       deliver(initial);
     }
 
-    async function submit(input, waitContext) {
+    async function submit(input: Input, waitContext: Context): Promise<Result> {
       if (!active || sealed || fatal) throw failure('AttachmentClosed', 'The attachment is closed.', fatal);
       if (!input || typeof input.text !== 'string' || !input.text.trim() ||
           typeof input.requestId !== 'string' || !input.requestId.trim()) {
@@ -277,12 +293,12 @@ function createApplication(harness, defaultConversationId, storage, environments
         throw new TypeError('Unknown busy-input policy.');
       }
       waitContext.abortSignal?.throwIfAborted();
-      const wait = withCancel(withAbortSignal(child.context.abortSignal, waitContext));
+      const wait = withCancel(withAbortSignal(child.context.abortSignal!, waitContext));
       waits.add(wait);
-      let submission;
+      let submission: Submission | undefined;
       try {
         try {
-          submission = await conversation.submit({
+          submission = await conversation!.submit({
             type: 'input', content: input.text, requestId: input.requestId,
             whenBusy: input.whenBusy ?? 'followUp',
           }, wait.context);
@@ -291,23 +307,23 @@ function createApplication(harness, defaultConversationId, storage, environments
           throw failure('AdmissionUncertain', 'Input admission is uncertain. Do not resubmit automatically.', cause,
             { requestId: input.requestId });
         }
-        let receipt;
+        let receipt: SettledSubmissionRecord | undefined;
         try {
-          receipt = await submission.wait(wait.context);
+          const settled = receipt = await submission.wait(wait.context);
           const result = await enqueue(async () => {
-            const answer = receipt.status === 'done'
-              ? answerOf(await harness.commit(tx => tx.entry(receipt.answer), wait.context)) : undefined;
+            const answer = settled.status === 'done'
+              ? answerOf(await harness.commit(tx => tx.entry(settled.answer!), wait.context)) : undefined;
             if (answer && (!completed || answer.entryId > completed.entryId)) completed = answer;
-            if (!answer) problem = { code: 'Unanswered', message: `Input ${receipt.id} ended without an answer (${receipt.reason}).` };
+            if (!answer) problem = { code: 'Unanswered', message: `Input ${settled.id} ended without an answer (${'reason' in settled ? settled.reason : undefined}).` };
             deliver();
-            return { receipt, ...(answer ? { answer } : {}) };
+            return { receipt: settled, ...(answer ? { answer } : {}) };
           });
           if (!result) throw failure('SubmissionWaitFailed', 'The admitted input wait ended after detach.', undefined,
             { requestId: input.requestId, submissionId: submission.id });
           return result;
         } catch (cause) {
-          if (cause?.code === 'ReconciliationFailed' || cause?.code === 'SubmissionWaitFailed' ||
-              (receipt && !wait.context.abortSignal.aborted)) throw cause;
+          if (errorCode(cause) === 'ReconciliationFailed' || errorCode(cause) === 'SubmissionWaitFailed' ||
+              (receipt && !wait.context.abortSignal!.aborted)) throw cause;
           throw failure('SubmissionWaitFailed', 'The admitted input is no longer being awaited by this Client.', cause,
             { requestId: input.requestId, submissionId: submission.id });
         }
@@ -318,7 +334,7 @@ function createApplication(harness, defaultConversationId, storage, environments
     }
 
     try {
-      child.context.abortSignal.throwIfAborted();
+      child.context.abortSignal!.throwIfAborted();
       conversation = await harness.conversation(id, child.context);
       if (!conversation) throw failure('ConversationNotFound', 'The Conversation does not exist.');
       watch = await conversation.watch(child.context);
@@ -328,7 +344,7 @@ function createApplication(harness, defaultConversationId, storage, environments
       watch.start(frame => enqueue(() => project(frame, false)).catch(error => { void end('failed', error); }));
       void watch.closed.then(outcome => {
         if (!active) return;
-        void end(outcome.reason === 'session_closed' ? 'host_closed' : 'failed', outcome.error);
+        void end(outcome.reason === 'session_closed' ? 'host_closed' : 'failed', 'error' in outcome ? outcome.error : undefined);
       });
       if (!started) {
         started = true;

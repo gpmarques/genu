@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>genu — terminal behavior preview</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #13171c; color: #e6edf3; }
+    body { max-width: 58rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2.5rem); line-height: 1.5; }
+    h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+    h2 { font-size: 1.1rem; margin: 0 0 .75rem; }
+    p { color: #b8c4cf; }
+    section { margin: 1.5rem 0; border: 1px solid #38434e; border-radius: .5rem; padding: 1rem; }
+    pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .95rem/1.65 ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .thinking { color: #c0b5e8; }
+    .agent { color: #9bdbb0; }
+    .you { color: #92c8f5; }
+    .note { color: #a7b2bc; }
+    code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>genu / the same terminal conversation</h1>
+    <p>Illustrative, nonfunctional Product preview. These are desired behaviors, not test results or proof of recovery. Reasoning is represented only by placeholders.</p>
+    <p>Open with <code>npm run chat:resume:llama</code> · one local user · no conversation picker</p>
+  </header>
+  <main>
+    <section aria-labelledby="live">
+      <h2 id="live">1 / Live response — thinking → answer</h2>
+      <pre><span class="you">you&gt;</span> Help me outline a small task.
+<span class="thinking">thinking&gt; [readable model-provided thinking arrives incrementally…]</span>
+<span class="note">           [then the answer begins; these snapshots are not animation]</span>
+<span class="agent">agent&gt; First, define the task…</span>
+<span class="note">        [the same answer grows incrementally, without repeated chunks]</span></pre>
+      <p>No supplied readable thinking? Only the answer streams. Hidden or redacted reasoning is not shown.</p>
+    </section>
+    <section aria-labelledby="normal">
+      <h2 id="normal">2 / Normal quit → reopen</h2>
+      <pre><span class="note">[Reopened after the response completed: same saved conversation]</span>
+<span class="agent">agent&gt; First, define the task. Then choose one clear completion check.</span>
+<span class="note">[New input after reopening]</span>
+<span class="you">you&gt;</span> Let's refine that check.</pre>
+      <p>Only the last completed answer appears once at startup, even after multiple completed turns. No earlier user messages, earlier answers, or reasoning are replayed. Prior conversation context remains available for follow-up.</p>
+    </section>
+    <section aria-labelledby="recovery">
+      <h2 id="recovery">3 / Interrupt unfinished work → reopen → finish</h2>
+      <pre><span class="note">[Before closing]</span>
+<span class="you">you&gt;</span> Help me refine the check.
+<span class="thinking">thinking&gt; [readable thinking in progress…]</span>
+<span class="note">[Client closes before completion. Work resumes on reopening, not while closed.]</span>
+
+<span class="note">[Same conversation reopened; no manual resubmission]</span>
+<span class="thinking">thinking&gt; [the interrupted request may restart; new readable thinking…]</span>
+<span class="agent">agent&gt; Use one observable outcome as the completion check.</span>
+<span class="you">you&gt;</span> </pre>
+      <p>Desired recovery must finish within the agreed verification bound. Regenerated wording may differ; exact-last-token continuation is not promised. This static example cannot establish that recovery works.</p>
+    </section>
+  </main>
+</body>
+</html>

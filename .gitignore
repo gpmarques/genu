@@ -1,0 +1,6 @@
+node_modules/
+.genu/
+.env
+.env.*
+coverage/
+.test-output/

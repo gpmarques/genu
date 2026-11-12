@@ -1,0 +1,18 @@
+{
+  "name": "genu",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": {
+    "chat:resume:llama": "node --env-file-if-exists=.env src/chat.mjs",
+    "test": "node --test test/application.test.mjs test/terminal.test.mjs",
+    "test:acceptance": "node --env-file-if-exists=.env --test --test-concurrency=1 test/acceptance.test.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.2.0",
+    "@earendil-works/pi-ai": "1.2.0",
+    "@earendil-works/pi-durable": "1.2.0",
+    "@inquirer/input": "5.1.7"
+  }
+}

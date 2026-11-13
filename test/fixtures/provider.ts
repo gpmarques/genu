@@ -8,10 +8,21 @@ import type { AssistantMessage, ProviderStreams, TranscriptContext, ToolCall, Mo
 import type { Extension, SubmissionRecord, SubmissionId, EntryId, TaskId, HarnessInspection } from '@earendil-works/pi-durable';
 import type { Answer, View } from '../../src/application.ts';
 
-export type FixtureRequest = { context: TranscriptContext; signal: AbortSignal; ended: boolean };
+export function hostCatalog(baseUrl = 'http://127.0.0.1:8080/v1') {
+  const models: Model<'openai-completions'>[] = ['model-a', 'model-b'].map(id => ({
+    id, name: id, provider: 'local', api: 'openai-completions', baseUrl,
+    input: ['text'], reasoning: false, contextWindow: 16384, maxTokens: 2048,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }));
+  return { default: { provider: 'local', modelId: 'model-a' }, builtinProviders: [],
+    providers: [{ id: 'local', apiKeyEnv: null }], models };
+}
+
+export type FixtureRequest = { modelId: string; context: TranscriptContext; signal: AbortSignal; ended: boolean };
 export type FixtureStep = { text?: string; thinking?: string; redacted?: boolean; opaque?: boolean;
   calls?: Omit<ToolCall, 'type'>[]; content?: AssistantMessage['content']; gate?: Promise<unknown>; delay?: number; error?: string };
-export type FixtureOptions = { reply?: (request: FixtureRequest, ordinal: number) => FixtureStep[] | Promise<FixtureStep[]>; extensions?: Extension[] };
+export type FixtureOptions = { reply?: (request: FixtureRequest, ordinal: number) => FixtureStep[] | Promise<FixtureStep[]>; extensions?: Extension[];
+  modelIds?: readonly string[]; defaultModel?: string };
 type TraceView = Pick<View, 'initial'> & Partial<Pick<View, 'completed' | 'pending'>> & {
   response?: Pick<NonNullable<View['response']>, 'taskId' | 'thinking' | 'text'>;
 };
@@ -72,7 +83,7 @@ export function isRecordedEvent(value: unknown): value is RecordedEvent {
 }
 
 /** Newly authored deterministic Adapter at the native provider Interface. No HTTP or external models. */
-export function fixture({ reply = () => [{ text: 'fixture answer' }], extensions = [] }: FixtureOptions = {}) {
+export function fixture({ reply = () => [{ text: 'fixture answer' }], extensions = [], modelIds = ['fixture'], defaultModel = modelIds[0] }: FixtureOptions = {}) {
   const requests: FixtureRequest[] = [];
   const model: Model<'fixture'> = {
     id: 'fixture', name: 'Fixture', provider: 'fixture', api: 'fixture', baseUrl: 'http://unused.invalid',
@@ -83,10 +94,10 @@ export function fixture({ reply = () => [{ text: 'fixture answer' }], extensions
     assert.ok(options?.signal, 'Native fixture requests require a cancellation signal.');
     const signal = options.signal;
     const events = createAssistantMessageEventStream();
-    const request = { context: structuredClone(context), signal, ended: false };
+    const request = { modelId: _model.id, context: structuredClone(context), signal, ended: false };
     requests.push(request);
     const partial: AssistantMessage = {
-      role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
+      role: 'assistant', content: [], api: _model.api, provider: _model.provider, model: _model.id,
       stopReason: 'stop', timestamp: Date.now(),
       usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -122,14 +133,14 @@ export function fixture({ reply = () => [{ text: 'fixture answer' }], extensions
   };
   const models = createModels();
   models.setProvider(createProvider({
-    id: 'fixture', models: [model], api: { stream, streamSimple: stream },
+    id: 'fixture', models: modelIds.map(id => ({ ...model, id })), api: { stream, streamSimple: stream },
     auth: { apiKey: { name: 'Fixture', resolve: async () => ({ auth: { apiKey: 'fixture-only' } }) } },
   }));
   const registry = createRegistry();
   registry.install(CodingTools);
   for (const extension of extensions) registry.install(extension);
   return { models, registry, requests,
-    agent: { model: { provider: model.provider, modelId: model.id }, cwd: process.cwd() } };
+    agent: { model: { provider: model.provider, modelId: defaultModel }, cwd: process.cwd() } };
 }
 
 export function assertStages(host: TraceHost, since: number, result: {answer: Pick<Answer, 'entryId' | 'taskId'>; persisted: PersistedEvent}) {

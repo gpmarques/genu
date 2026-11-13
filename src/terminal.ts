@@ -1,11 +1,12 @@
 import inputPrompt from '@inquirer/input';
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
 import { withCancel, awaitWithContext } from '@earendil-works/chord/context';
 import type { Context } from '@earendil-works/chord';
 import type { TaskId } from '@earendil-works/pi-durable';
-import type { Application, Answer, Client, View } from './application.ts';
+import { isManagementFailure, type Application, type Answer, type Client, type View } from './application.ts';
 
 export type TerminalStreams = {
   input: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -17,9 +18,11 @@ type Segment = { thinking: string; text: string; tools: Map<string, string>; fin
 function outputWriter(output: TerminalStreams['output'], notify: ((error: unknown) => void) | undefined) {
   let pending = 0;
   let released = false;
+  let stopped = false;
   const onError = (error: unknown) => notify?.(error);
   output.on('error', onError);
-  function write(text: string | Uint8Array, callback?: (error?: Error | null) => void) {
+  function writeNative(text: string | Uint8Array, callback: (error?: Error | null) => void) {
+    if (stopped) { callback(); return; }
     pending++;
     function written(error?: unknown) {
       if (error) onError(error);
@@ -29,13 +32,28 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
       if (released && pending === 0) setImmediate(() => output.removeListener('error', onError));
     }
     try { output.write(text, written); }
-    catch (error) { written(error); if (!callback) throw error; }
+    catch (error) { written(error); }
+  }
+  // Queue on an owned stream so cancelled prints never enter the borrowed stream's queue.
+  const forwarding = new Writable({ write(chunk, _encoding, callback) { writeNative(chunk, callback); } });
+  forwarding.on('error', onError);
+  function write(text: string | Uint8Array) {
+    if (stopped) return;
+    forwarding.write(text);
   }
   return {
     write,
+    stop() { stopped = true; },
+    drain() {
+      const drained = finished(forwarding, { cleanup: true });
+      void drained.catch(() => {});
+      forwarding.end();
+      return drained;
+    },
     promptOutput() {
       // Inquirer ends its destination, so each prompt owns a fresh forwarding stream.
-      const stream = new Writable({ write(chunk, _encoding, callback) { write(chunk, callback); } });
+      // Acknowledge queueing here so prompt bytes enter the shared queue before Inquirer settles.
+      const stream = new Writable({ write(chunk, _encoding, callback) { write(chunk); callback(); } });
       for (const key of ['isTTY', 'columns', 'rows'] as const) {
         Object.defineProperty(stream, key, { get: () => output[key] });
       }
@@ -44,6 +62,7 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
       return stream;
     },
     async finish() {
+      stopped = true;
       // Observe errors already due this event turn, never wait for a blocked write callback.
       await new Promise(resolve => setImmediate(resolve));
       notify = undefined;
@@ -54,27 +73,39 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
 }
 
 /**
- * The only Client. It receives no native Storage or Harness handles.
+ * A Client. It receives no native Storage or Harness handles.
  */
-export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context): Promise<void> {
+export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context, onStop?: () => void): Promise<void> {
   const local = withCancel(context);
   const signal = local.context.abortSignal!;
   const segments = new Map<TaskId, Segment>();
   let completedId = 0;
   let currentTask: TaskId | undefined;
   let ownWait = false;
+  let commandWait = false;
   let lineOpen = false;
   let label: string | undefined;
   let ready = Promise.withResolvers<void>();
   let readyResolved = false;
   void ready.promise.catch(() => {});
   let attachment: Client | undefined;
+  let activeToken = {};
+  let pendingToken: object | undefined;
   let clientFailure: unknown;
   let outputFailure: unknown;
   let primary: unknown;
   let reader: ReturnType<typeof createInterface> | undefined;
   const cleanupErrors: unknown[] = [];
+  let stopping = false;
+  function notifyStop() {
+    if (signal.aborted) writer.stop();
+    if (stopping) return;
+    stopping = true;
+    try { onStop?.(); } catch (error) { cleanupErrors.push(error); }
+  }
   const writer = outputWriter(output, failOutput);
+  signal.addEventListener('abort', notifyStop, { once: true });
+  if (signal.aborted) notifyStop();
   function failOutput(error: unknown) {
     outputFailure ??= error;
     local.cancel(error);
@@ -164,42 +195,172 @@ export async function runTerminal(application: Application, { input, output }: T
     }
     prune();
   }
+  function observer(token: object) {
+    let initial = true;
+    return (view: View) => {
+      if (stopping || signal.aborted) return;
+      if (token !== activeToken) {
+        if (token !== pendingToken) return;
+        activeToken = token;
+        pendingToken = undefined;
+        newLine();
+        segments.clear();
+        completedId = 0;
+        currentTask = undefined;
+        ownWait = false;
+        ready = Promise.withResolvers<void>();
+        readyResolved = false;
+        void ready.promise.catch(() => {});
+      }
+      if (initial) {
+        initial = false;
+        newLine();
+        print('conversation', `${view.conversation.id}: ${view.conversation.title} (current)`);
+        newLine();
+      }
+      render(view);
+    };
+  }
+  function watchEnd(client: Client, token: object) {
+    void client.closed.then(end => {
+      if (token !== activeToken) return;
+      // The Host closes on normal stop too; that expected closure must not cancel output drain.
+      if (stopping && end.reason === 'host_closed') return;
+      if (end.reason === 'failed' || end.reason === 'observer_failed') clientFailure = end.error ?? new Error('The Client failed.');
+      if (end.reason !== 'detached') local.cancel(end.error ?? new Error('The Application closed.'));
+    });
+  }
+  function commandError(message: string) {
+    newLine(); print('error', message); newLine();
+  }
   const stop = () => local.cancel();
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   try {
     // Piped lines are buffered by Node while an answer runs, not dropped between prompts.
-    if (!input.isTTY) reader = createInterface({ input, crlfDelay: Infinity, terminal: false });
+    let inputClosed = false;
+    if (!input.isTTY) {
+      reader = createInterface({ input, crlfDelay: Infinity, terminal: false });
+      reader.once('close', () => { inputClosed = true; });
+    }
     const lines = reader?.[Symbol.asyncIterator]();
-    attachment = await application.attach(application.defaultConversationId, render, local.context);
-    void attachment.closed.then(end => {
-      if (end.reason === 'failed' || end.reason === 'observer_failed') clientFailure = end.error ?? new Error('The Client failed.');
-      if (end.reason !== 'detached') local.cancel(end.error ?? new Error('The Application closed.'));
-    });
+    attachment = await application.attach(application.defaultConversationId, observer(activeToken), local.context);
+    watchEnd(attachment, activeToken);
+    let nextLine = lines?.next();
+    void nextLine?.catch(() => {});
+    async function readLine(name: string): Promise<string | undefined> {
+      if (input.isTTY) {
+        if (!input.readable) local.cancel();
+        input.once('end', stop);
+        try {
+          return await inputPrompt({ message: `${name}>`, theme: { prefix: '', style: { message: (value: string) => value } } },
+            { input, output: writer.promptOutput(), signal });
+        } finally { input.removeListener('end', stop); }
+      }
+      write(prefix(name));
+      const line = await awaitWithContext(nextLine!, local.context);
+      if (line.done) { write('\n'); return; }
+      const stopOnEOF = !inputClosed;
+      // A buffered next line is not EOF, even after the underlying stream closes.
+      nextLine = lines!.next();
+      void nextLine.then(next => {
+        if (next.done && stopOnEOF && (ownWait || commandWait)) local.cancel();
+      }, () => {});
+      return line.value;
+    }
     while (!signal.aborted) {
       await awaitWithContext(ready.promise, local.context);
       newLine();
-      let text;
-      if (input.isTTY) {
-        text = await inputPrompt({ message: 'you>', theme: { prefix: '', style: { message: (value: string) => value } } },
-          { input, output: writer.promptOutput(), signal });
-      } else {
-        write(prefix('you'));
-        const line = await awaitWithContext(lines!.next(), local.context);
-        if (line.done) { write('\n'); break; }
-        text = line.value;
-        write(`${text}\n`);
+      let text = await readLine('you');
+      if (text === undefined) break;
+      const unsafeCommand = text.trimStart().startsWith('/') && /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text);
+      if (!input.isTTY) write(unsafeCommand ? '[invalid command]\n' : `${text}\n`);
+      if (unsafeCommand) {
+        commandError('A command must be one line without control characters.');
+        continue;
       }
       text = text.trim();
-      if (text === '/quit') break;
       if (!text) continue;
+      if (!attachment) throw new Error('The Client is not attached.');
+      const source: Client = attachment;
+      if (text.startsWith('/')) {
+        const command = /^(\/\S+)(?: +(.*))?$/u.exec(text);
+        const name = command?.[1], argument = command?.[2];
+        if (name === '/quit' && argument === undefined) break;
+        if (!command || (name !== '/new' && name !== '/list' && name !== '/open' && name !== '/rename' && name !== '/delete') ||
+            (name === '/list' && argument !== undefined)) {
+          commandError('Use /new [title], /list, /open <id>, /rename <id> <title>, /delete <id>, or /quit.');
+          continue;
+        }
+        const rename = name === '/rename' ? /^(\S+) +(.+)$/u.exec(argument ?? '') : undefined;
+        if (name === '/rename' && !rename) {
+          commandError('Use /rename <id> <title> with a nonempty title.');
+          continue;
+        }
+        const idText = name === '/rename' ? rename![1] : argument;
+        if ((name === '/open' || name === '/rename' || name === '/delete') &&
+            (!idText || !/^[1-9][0-9]*$/.test(idText) || !Number.isSafeInteger(Number(idText)))) {
+          commandError(`Use ${name} with a positive decimal ID, without signs or leading zeros.`);
+          continue;
+        }
+        const sourceToken = activeToken;
+        commandWait = true;
+        try {
+          if (name === '/list') {
+            for (const row of await source.list(local.context)) {
+              print('conversation', `${row.id}: ${row.title}${row.current ? ' (current)' : ''}`);
+              newLine();
+              for (const problem of row.problems) commandError(`${problem.code}: ${problem.message}`);
+            }
+          } else if (name === '/rename') {
+            const row = await source.rename(Number(idText), rename![2]!, local.context);
+            print('conversation', `${row.id}: ${row.title}`); newLine();
+          } else if (name === '/delete') {
+            const row = (await source.list(local.context)).find(row => row.id === Number(idText));
+            if (!row) { commandError(`Conversation ${idText} is unavailable.`); continue; }
+            if (row.deleteRefusal) {
+              const reason = { current: 'it is current in this Client', startup_selected: 'it is the saved startup selection',
+                attached: 'a Client is attached', opening: 'it is being opened', work_pending: 'the store has pending work' }[row.deleteRefusal];
+              commandError(`Cannot logically delete Conversation ${row.id}: ${reason}.`);
+              continue;
+            }
+            print('warning', `Logical delete Conversation ${row.id} ${JSON.stringify(row.title)}? It will leave normal use. Its title and history remain in saved data. This does not erase data. Type DELETE ${row.id} to confirm, or press Enter to cancel.`);
+            newLine();
+            const confirmation = await readLine('confirm');
+            if (confirmation === undefined) break;
+            if (!input.isTTY) write(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(confirmation) ? '[invalid confirmation]\n' : `${confirmation}\n`);
+            if (confirmation !== `DELETE ${row.id}`) { commandError('Logical deletion cancelled.'); continue; }
+            const deleted = await source.delete({ id: row.id, title: row.title }, local.context);
+            print('conversation', `Logically deleted Conversation ${deleted.id}. Its title and history remain in saved data.`);
+            newLine();
+          } else {
+            const token = {};
+            pendingToken = token;
+            const replacement: Client = name === '/new'
+              ? await source.create(argument, observer(token), local.context)
+              : await source.open(Number(argument), observer(token), local.context);
+            attachment = replacement;
+            watchEnd(replacement, token);
+          }
+        } catch (error) {
+          pendingToken = undefined;
+          if (signal.aborted) throw error;
+          if (activeToken === sourceToken && isManagementFailure(error) &&
+              (error.selection?.state === 'unchanged' || (!error.selection && error.mutation === 'none'))) {
+            commandError(`${error.code}: ${error.message}`);
+            if (error.code === 'TitleChanged') commandError('Run /delete again to review the current title and confirm.');
+            if (error.createdId !== undefined) commandError(`Conversation ${error.createdId} was created but not opened.`);
+          } else throw error;
+        } finally { commandWait = false; }
+        continue;
+      }
       ready = Promise.withResolvers<void>();
       readyResolved = false;
       // Attach a handler immediately: a problem view can arrive before the foreground wait completes.
       void ready.promise.catch(() => {});
       ownWait = true;
       try {
-        const result = await attachment.submit({ text, requestId: randomUUID() }, local.context);
+        const result = await source.submit({ text, requestId: randomUUID() }, local.context);
         if (result.receipt.status !== 'done' || !result.answer) throw new Error('The input ended without an answer.');
         final(result.answer, true);
       } finally { ownWait = false; prune(); }
@@ -209,16 +370,23 @@ export async function runTerminal(application: Application, { input, output }: T
     if (outputFailure && error !== outputFailure &&
         !(error !== null && (typeof error === 'object' || typeof error === 'function') && 'cause' in error && error.cause === outputFailure)) primary ??= error;
   } finally {
+    notifyStop();
+    if (!signal.aborted && primary === undefined && cleanupErrors.length === 0) {
+      try {
+        newLine();
+        await awaitWithContext(writer.drain(), local.context);
+      } catch (error) { if (!signal.aborted) cleanupErrors.push(error); }
+    }
     local.cancel();
     try { reader?.close(); } catch (error) { cleanupErrors.push(error); }
     try { if (attachment) await attachment.detach(); } catch (error) { cleanupErrors.push(error); }
     segments.clear();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
-    try { newLine(); } catch (error) { cleanupErrors.push(error); }
+    signal.removeEventListener('abort', notifyStop);
     await writer.finish();
   }
-  const errors = [primary, ...cleanupErrors, outputFailure]
+  const errors = [primary === undefined ? clientFailure : primary, ...cleanupErrors, outputFailure]
     .filter((error, index, all) => error !== undefined && all.indexOf(error) === index);
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, 'Terminal and cleanup failed.');

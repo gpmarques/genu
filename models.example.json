@@ -1,0 +1,23 @@
+{
+  "default": { "provider": "local", "modelId": "model-a" },
+  "builtinProviders": [],
+  "providers": [
+    { "id": "local", "apiKeyEnv": null, "baseUrlEnv": "LLAMA_BASE_URL" }
+  ],
+  "models": [
+    {
+      "id": "model-a", "name": "Local A", "provider": "local",
+      "api": "openai-completions", "baseUrl": "http://127.0.0.1:8080/v1",
+      "input": ["text"], "reasoning": false,
+      "contextWindow": 16384, "maxTokens": 2048,
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    },
+    {
+      "id": "model-b", "name": "Local B", "provider": "local",
+      "api": "openai-completions", "baseUrl": "http://127.0.0.1:8080/v1",
+      "input": ["text"], "reasoning": false,
+      "contextWindow": 16384, "maxTokens": 2048,
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    }
+  ]
+}

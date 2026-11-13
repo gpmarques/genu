@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>genu: Conversation commands, Product mockup</title>
+  <style>
+    :root { color-scheme: dark; --page: #11151b; --panel: #1a2029; --text: #e4e9ef; --muted: #b2bdca; --line: #354252; --accent: #85d9df; --warning: #f0cc83; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.55 system-ui, sans-serif; }
+    main { max-width: 940px; margin: auto; padding: 32px 20px 56px; }
+    h1 { margin: 0 0 12px; font-size: clamp(1.5rem, 4vw, 2rem); }
+    h2 { margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--line); font-size: 1.05rem; }
+    p { max-width: 78ch; }
+    a { color: var(--accent); }
+    .notice { padding: 14px 18px; border: 1px solid var(--warning); border-radius: 8px; color: var(--warning); }
+    .note { color: var(--muted); }
+    section { margin-top: 24px; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+    pre { margin: 0; padding: 18px; overflow-x: auto; font: 14px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 2; }
+    .command { color: var(--accent); }
+    .warning { color: var(--warning); }
+    .current { color: #a4e7b4; }
+    section p { margin: 0; padding: 0 18px 16px; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    @media (prefers-color-scheme: light) {
+      :root { color-scheme: light; --page: #f4f6f9; --panel: #fff; --text: #1d2938; --muted: #43566a; --line: #becad5; --accent: #075f69; --warning: #745000; }
+      .current { color: #236332; }
+    }
+    @media (max-width: 520px) { main { padding: 22px 12px 36px; } pre { padding: 14px; font-size: 12px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Conversation commands in the existing terminal</h1>
+    <p class="notice">Static Product mockup. Not implemented. Gate 1 and its narrow startup amendment passed parent review under delegated authority. Revised Gate 2 also passed parent and independent design review. Gate 3 review is pending. This is not runtime proof.</p>
+    <p>One saved home. Commands run at idle prompts. IDs and transcript text below are illustrative, not runtime evidence.</p>
+    <p class="note">Logical deletion removes a Conversation from normal use. Its title and history remain in saved data. This does not erase data.</p>
+    <p><a href="../01-product.md">Product draft</a> · <a href="../native-reuse.md">Native evidence</a></p>
+  </header>
+
+  <section aria-labelledby="commands">
+    <h2 id="commands">Create, list, rename, and open</h2>
+    <pre><span class="current">Conversation 1 · Notes · current</span>
+agent&gt; Add a small test before changing the parser.
+
+<span class="command">you&gt; /new Parser</span>
+system&gt; Created Conversation 24 · Parser · current
+system&gt; No completed answer.
+
+<span class="command">you&gt; Give one short next step.</span>
+agent&gt; Write a test for an empty input.
+
+<span class="command">you&gt; /list</span>
+system&gt; ID   Title          Selection
+         1    Notes
+         24   Parser         current
+
+<span class="command">you&gt; /rename 24 Parser work</span>
+system&gt; Renamed Conversation 24 · Parser work
+system&gt; Only the title changed.
+
+<span class="command">you&gt; /open 1</span>
+<span class="current">system&gt; Conversation 1 · Notes · current</span>
+agent&gt; Add a small test before changing the parser.
+
+<span class="command">you&gt; /open 24</span>
+<span class="current">system&gt; Conversation 24 · Parser work · current</span>
+agent&gt; Write a test for an empty input.</pre>
+    <p class="note">Open displays only the latest successful answer once. Earlier messages and thinking are not replayed.</p>
+  </section>
+
+  <section aria-labelledby="deletion">
+    <h2 id="deletion">Logical deletion requires an exact confirmation</h2>
+    <pre><span class="command">you&gt; /delete 1</span>
+<span class="warning">system&gt; Logical delete Conversation 1 "Notes"?
+system&gt; It will leave normal use.
+system&gt; Its title and history remain in saved data.
+system&gt; This does not erase data.
+system&gt; Type DELETE 1 to confirm, or press Enter to cancel.</span>
+<span class="command">confirm&gt; DELETE 1</span>
+system&gt; Logically deleted Conversation 1.
+system&gt; Its title and history remain in saved data.
+
+<span class="command">you&gt; /list</span>
+system&gt; ID   Title          Selection
+         24   Parser work    current
+
+<span class="command">you&gt; /open 1</span>
+error&gt; Conversation 1 is logically deleted.
+error&gt; Its title and history remain in saved data.</pre>
+    <p class="note">Confirmation input stays local. It never becomes a model prompt. No restore or erasure command is included.</p>
+  </section>
+
+  <section aria-labelledby="refusals">
+    <h2 id="refusals">Cancellation and safety refusals</h2>
+    <p class="note">These are separate examples. Cancellation uses an eligible target before logical deletion.</p>
+    <pre><span class="command">you&gt; /delete 43</span>
+<span class="warning">system&gt; Logical delete Conversation 43 "Scratch"?
+system&gt; It will leave normal use.
+system&gt; Its title and history remain in saved data.
+system&gt; This does not erase data.
+system&gt; Type DELETE 43 to confirm, or press Enter to cancel.</span>
+<span class="command">confirm&gt; [Enter]</span>
+system&gt; Cancelled. Conversation 43 is unchanged.
+
+<span class="command">you&gt; /delete 24</span>
+error&gt; Conversation 24 is current. Open another Conversation first.
+error&gt; Nothing changed.
+
+<span class="command">you&gt; /delete 43</span>
+error&gt; Conversation 43 is attached to a Client.
+error&gt; Nothing changed.
+
+<span class="command">you&gt; /delete 43</span>
+error&gt; Logical deletion is unavailable while saved work is unfinished.
+error&gt; Nothing changed.</pre>
+    <p class="note">EOF, an interrupt, or an answer other than the exact confirmation also cancels deletion. Commands during a run are outside this feature.</p>
+  </section>
+
+  <section aria-labelledby="restart">
+    <h2 id="restart">Quit and reopen the saved selection</h2>
+    <pre><span class="command">you&gt; /quit</span>
+
+[The user starts genu again.]
+<span class="current">Conversation 24 · Parser work · current</span>
+agent&gt; Write a test for an empty input.
+<span class="command">you&gt; What test did you suggest?</span>
+agent&gt; A test for an empty input.</pre>
+    <p class="note">This illustrates the proposed restart behavior. It is not a passing recovery or model test.</p>
+  </section>
+
+  <section aria-labelledby="models">
+    <h2 id="models">Configured defaults never replace a saved model</h2>
+    <p class="note">Separate example. Configuration explicitly declares local/model-a and local/model-b, with local/model-b as default. These names are illustrative, not file syntax.</p>
+    <pre><span class="command">you&gt; /open 1</span>
+<span class="current">system&gt; Conversation 1 · Notes · current</span>
+system&gt; Saved model: local/model-a
+agent&gt; Add a small test before changing the parser.
+
+<span class="command">you&gt; /new Review</span>
+<span class="current">system&gt; Created Conversation 64 · Review · current</span>
+system&gt; Configured default model: local/model-b
+system&gt; No completed answer.
+
+<span class="command">you&gt; /open 1</span>
+<span class="current">system&gt; Conversation 1 · Notes · current</span>
+system&gt; Saved model: local/model-a
+agent&gt; Add a small test before changing the parser.
+
+[The model-a definition is later removed from test-owned configuration.]
+[The user reopens the saved Conversation.]
+<span class="warning">error&gt; Saved model local/model-a is not configured.
+error&gt; Saved model unchanged; no replacement selected.
+error&gt; Saved history retained.</span></pre>
+    <p class="note">New Conversations use the explicit configured default without history. Existing Conversations keep their saved model, working directory, and configuration.</p>
+    <p class="note">Parent-approved amendment: opening can update saved work status or retain an interrupted partial response. It must not erase history, select a replacement, resubmit input, or start new model/tool work before validation.</p>
+    <p class="note">No model picker or model-changing command is required. Credentials stay outside the model file and saved Conversation. No service model is chosen automatically.</p>
+  </section>
+
+  <footer>
+    <p class="note">The existing runtime requirement is Bun 1.4.4. Historical P6 and manual real-terminal acceptance gaps remain open.</p>
+  </footer>
+</main>
+</body>
+</html>

@@ -1,8 +1,7 @@
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
-import { createModels, createProvider } from '@earendil-works/pi-ai';
-import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { loadHostModels } from '../../src/chat.ts';
 import { Harness, createRegistry, defineExtension, hook, GenerationTask, ToolTask } from '@earendil-works/pi-durable';
 import { CodingTools } from '@earendil-works/pi-durable/tools';
 import { runTerminal } from '../../src/terminal.ts';
@@ -11,29 +10,28 @@ import { openApplication, type Application } from '../../src/application.ts';
 import { fixture, until, type FixtureEvent } from './provider.ts';
 import assert from 'node:assert/strict';
 import type { TaskId } from '@earendil-works/pi-durable';
-import type { ProviderStreams } from '@earendil-works/pi-ai';
 
 const [directoryArgument, modeArgument] = process.argv.slice(2);
 assert.ok(directoryArgument && modeArgument, 'Fixture directory and mode are required.');
 const directory = directoryArgument, mode = modeArgument;
 const send = (message: FixtureEvent) => process.send?.({ at: Date.now(), ...message });
-const deterministic = mode === 'real' ? undefined : fixture({ reply: () => ['crash', 'interrupt'].includes(mode)
-  ? [{ text: 'unfinished' }, { text: 'never', delay: 60000 }]
-  : [{ text: 'saved' }, { text: 'saved answer' }] });
-const native = deterministic ?? realConfiguration();
-native.agent.cwd = directory;
-if (mode === 'missing-model') native.models.clearProviders();
-if (mode === 'missing-cwd') {
-  const open = Harness.open;
-  Harness.open = async (...args) => {
-    const harness = await open(...args);
-    const root = await harness.root(ctx);
-    await root.configure({ cwd: join(directory, 'missing-workspace') }, ctx);
-    return harness;
-  };
-}
 let application: Application | undefined;
 try {
+  const deterministic = mode === 'real' ? undefined : fixture({ reply: () => ['crash', 'interrupt'].includes(mode)
+    ? [{ text: 'unfinished' }, { text: 'never', delay: 60000 }]
+    : [{ text: 'saved' }, { text: 'saved answer' }] });
+  const configured = deterministic ?? await realConfiguration();
+  const native = { ...configured, agent: { ...configured.agent, cwd: directory } };
+  if (mode === 'missing-model') { assert.ok(deterministic); deterministic.models.clearProviders(); }
+  if (mode === 'missing-cwd') {
+    const open = Harness.open;
+    Harness.open = async (...args) => {
+      const harness = await open(...args);
+      const root = await harness.root(ctx);
+      await root.configure({ cwd: join(directory, 'missing-workspace') }, ctx);
+      return harness;
+    };
+  }
   const storage = await openNodeSqliteStorage(join(directory, 'state.sqlite'));
   if (mode === 'real') {
     const commit = storage.commit.bind(storage);
@@ -111,9 +109,8 @@ try {
   process.disconnect?.();
 }
 
-function realConfiguration() {
-  const baseUrl = (process.env.LLAMA_BASE_URL || 'http://127.0.0.1:8080/v1').replace(/\/+$/, '');
-  const key = process.env.LLAMA_API_KEY || 'genu-local-no-auth';
+async function realConfiguration() {
+  const { models, agent } = await loadHostModels(process.cwd(), process.env);
   const intervals: {taskId: TaskId; closed: boolean}[] = [];
   const recordRequest = hook(GenerationTask, {
     beforeRequest(_request, api) {
@@ -128,24 +125,16 @@ function realConfiguration() {
       send({ stage: 'provider-complete', taskId: api.taskId });
     },
   });
-  const api = openAICompletionsApi();
-  const streams: ProviderStreams = {
-    ...api,
-    streamSimple(model, context, options) {
-      const unresolved = intervals.filter(interval => !interval.closed);
-      if (unresolved.length !== 1) throw new Error('No unique serial request interval.');
-      const interval = unresolved[0]; // Immutable per-call association, not a global current task.
-      return api.streamSimple(model, context, { ...options, onResponse: response => {
-        send({ stage: 'http-response', taskId: interval.taskId, status: response.status });
-      } });
-    },
+  const streamSimple = models.streamSimple.bind(models);
+  models.streamSimple = (model, context, options) => {
+    const unresolved = intervals.filter(interval => !interval.closed);
+    if (unresolved.length !== 1) throw new Error('No unique serial request interval.');
+    const interval = unresolved[0]; // Immutable per-call association, not a global current task.
+    return streamSimple(model, context, { ...options, onResponse: (response, responseModel) => {
+      send({ stage: 'http-response', taskId: interval.taskId, status: response.status });
+      return options?.onResponse?.(response, responseModel);
+    } });
   };
-  const models = createModels();
-  models.setProvider(createProvider({ id: 'llama', baseUrl,
-    auth: { apiKey: { name: 'Local server', resolve: async () => ({ auth: { apiKey: key } }) } },
-    models: [{ id: 'qwen3.5-0.8b-bf16', name: 'Local Qwen', provider: 'llama', api: 'openai-completions',
-      baseUrl, input: ['text'], reasoning: false, contextWindow: 16384, maxTokens: 2048,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }], api: streams }));
   const registry = createRegistry();
   registry.install(CodingTools);
   registry.install(defineExtension({ name: 'acceptance-observation', hooks: [recordRequest,
@@ -153,5 +142,5 @@ function realConfiguration() {
       send({ stage: 'tool-result', name: call.name, isError: result.isError === true });
     } }),
   ] }));
-  return { models, registry, agent: { model: { provider: 'llama', modelId: 'qwen3.5-0.8b-bf16' }, cwd: directory } };
+  return { models, registry, agent };
 }

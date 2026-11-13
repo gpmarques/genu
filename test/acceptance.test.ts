@@ -33,8 +33,16 @@ interface Host {
   exit: Promise<void>; code?: number | null; signal?: NodeJS.Signals | null;
 }
 
+// Keep bootstrap causes internal, before artifacts, requests, or test registration.
+try {
 // Explicit acceptance only. This file never starts, restarts, or configures a model server.
-const baseUrl = new URL(process.env.LLAMA_BASE_URL || 'http://127.0.0.1:8080/v1');
+const { loadHostModels } = await import('../src/chat.ts');
+const configured = await loadHostModels(process.cwd(), process.env);
+assert.ok(configured.agent.model);
+const descriptor = configured.models.getModel(configured.agent.model.provider, configured.agent.model.modelId);
+assert.ok(descriptor?.api === 'openai-completions', 'Acceptance requires an explicitly declared Completions model.');
+const baseUrl = new URL(descriptor.baseUrl);
+const authentication = await configured.models.getAuth(descriptor);
 assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(baseUrl.hostname), 'Acceptance permits only the user-managed localhost server.');
 await mkdir('.test-output', { recursive: true });
 const artifacts = await mkdtemp(resolve('.test-output/acceptance-'));
@@ -49,7 +57,7 @@ console.log('Manual real-TTY verification is separate and still required. See RE
 let serverReady = false;
 try {
   const response = await fetch(baseUrl.href.replace(/\/$/, '') + '/models', {
-    headers: process.env.LLAMA_API_KEY ? { Authorization: `Bearer ${process.env.LLAMA_API_KEY}` } : {},
+    headers: authentication?.auth.apiKey ? { Authorization: `Bearer ${authentication.auth.apiKey}` } : {},
     signal: AbortSignal.timeout(5000),
   });
   serverReady = response.ok;
@@ -278,3 +286,7 @@ test('P6-terminal-and-tools: real native read/write/edit/bash in a test-owned wo
 });
 
 test.after(async () => { await logLane; });
+} catch {
+  process.stderr.write('Acceptance bootstrap failed.\n');
+  process.exitCode = 1;
+}

@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runCase, assertBodyActive, sendInput, OWNED_CLEANUP_MS } from './fixtures/acceptance-case.ts';
+import { assertStages, assertTerminalStreaming, type RecordedEvent, type PersistedEvent } from './fixtures/provider.ts';
+import type { TaskId, EntryId } from '@earendil-works/pi-durable';
 
 await mkdir('.test-output', { recursive: true });
 const artifacts = await mkdtemp(resolve('.test-output/runner-'));
@@ -169,4 +171,88 @@ test('runner: timed-out continuations cannot admit later work', async () => {
   assert.equal(admitted, false);
   assert.ok(blocked instanceof Error);
   assert.match(blocked.message, /test timed out after 300ms/);
+});
+
+function stageTrace() {
+  const hostId = 101, taskId = 9 as TaskId;
+  const initial = { hostId, at: 1, stage: 'view' as const, view: { initial: true, response: { taskId, thinking: 'saved', text: '' } } };
+  const request = { hostId, at: 2, stage: 'generation-request' as const, taskId };
+  const http = { hostId, at: 3, stage: 'http-response' as const, taskId, status: 200 };
+  const replay = { hostId, at: 4, stage: 'view' as const, view: { initial: false, response: { taskId, thinking: 'saved', text: '' } } };
+  const fresh = { hostId, at: 5, stage: 'view' as const, view: { initial: false, response: { taskId, thinking: 'saved plus new', text: '' } } };
+  const complete = { hostId, at: 6, stage: 'provider-complete' as const, taskId };
+  const persisted: PersistedEvent = { hostId, at: 7, stage: 'persisted', status: 'done', answer: 12 as EntryId };
+  const host: {hostId: number; messages: RecordedEvent[]} = { hostId, messages: [initial, request, http, replay, fresh, complete, persisted] };
+  return { host, result: { answer: { entryId: 12 as EntryId, taskId }, persisted }, initial, request, http, replay, fresh, complete, persisted };
+}
+
+test('p5-stage: changed content after the recovered request passes with the same native task', () => {
+  const { host, result } = stageTrace();
+  assert.doesNotThrow(() => assertStages(host, 0, result));
+});
+
+test('p5-stage: restored content replayed later is not fresh, even outside the since window', () => {
+  const { host, result, initial, request, http, replay, complete, persisted } = stageTrace();
+  host.messages = [initial, request, http, replay, complete, persisted];
+  assert.throws(() => assertStages(host, 1, result));
+});
+
+for (const stage of ['request', 'http', 'fresh', 'persisted'] as const) {
+  test(`p5-stage: wrong-host ${stage} cannot qualify`, () => {
+    const trace = stageTrace(), { host, result } = trace;
+    host.messages = [trace.request, trace.http, trace.fresh, trace.complete, trace.persisted]
+      .map(event => event === trace[stage] ? { ...event, hostId: 202 } : event);
+    if (stage === 'persisted') { const last = host.messages.at(-1); assert.ok(last?.stage === 'persisted'); result.persisted = last; }
+    assert.throws(() => assertStages(host, 0, result));
+  });
+}
+
+test('p5-stage: wrong-task and pre-HTTP content cannot qualify', () => {
+  const { host, result, request, http, fresh, complete, persisted } = stageTrace();
+  host.messages = [request, http, { ...fresh, view: { ...fresh.view, response: { ...fresh.view.response, taskId: 10 as TaskId } } }, complete, persisted];
+  assert.throws(() => assertStages(host, 0, result));
+  host.messages = [request, { ...fresh, at: 2.5 }, http, complete, persisted];
+  assert.throws(() => assertStages(host, 0, result));
+  host.messages = [request, { ...fresh, at: 2.5 }, http, fresh, complete, persisted];
+  assert.throws(() => assertStages(host, 0, result), 'replaying pre-HTTP content later is not new content');
+});
+
+test('p5-stage: late initial snapshots and content after provider completion cannot qualify', () => {
+  const { host, result, request, http, fresh, complete, persisted } = stageTrace();
+  host.messages = [request, http, { ...fresh, view: { ...fresh.view, initial: true } }, complete, persisted];
+  assert.throws(() => assertStages(host, 0, result));
+  host.messages = [request, http, complete, { ...fresh, at: 6.5 }, persisted];
+  assert.throws(() => assertStages(host, 0, result));
+});
+
+test('p5-stage: removing thinking without changing readable text is not fresh content', () => {
+  const { host, result, initial, request, http, replay, complete, persisted } = stageTrace();
+  initial.view.response.text = 'old answer';
+  replay.view.response = { taskId: 9 as TaskId, thinking: '', text: 'old answer' };
+  host.messages = [initial, request, http, replay, complete, persisted];
+  assert.throws(() => assertStages(host, 1, result));
+});
+
+test('p5-stage: a prior request on the same task cannot supply the current request content', () => {
+  const { host, result, request, http, replay, fresh, complete, persisted } = stageTrace();
+  const previous = [{ ...request, at: -4 }, { ...http, at: -3 }, { ...replay, at: -2 }, { ...complete, at: -1 }];
+  host.messages = [...previous, request, http, replay, complete, persisted];
+  assert.throws(() => assertStages(host, 0, result));
+  host.messages = [...previous, request, http, replay, fresh, complete, persisted];
+  assert.doesNotThrow(() => assertStages(host, 0, result));
+});
+
+test('review-5: whole-thinking reveal, split labels, and final-only answers are not streaming', () => {
+  assert.throws(() => assertTerminalStreaming([
+    { at: 1, text: 'thinking> whole thought' }, { at: 2, text: '\nagen' },
+    { at: 3, text: 't> answer' }, { at: 4, text: ' grows' },
+  ], 10, true), /Terminal thinking must grow/);
+  assert.throws(() => assertTerminalStreaming([
+    { at: 1, text: 'thinking> one' }, { at: 2, text: ' two' },
+    { at: 10, text: '\nagent> final-only answer' },
+  ], 10, true), /Terminal answer must grow/);
+  assertTerminalStreaming([{ at: 1, text: 'agent> one' }, { at: 2, text: ' two' }], 10, false);
+  assert.throws(() => assertTerminalStreaming([
+    { at: 1, text: 'thinking> invented\nagent> one' }, { at: 2, text: ' two' },
+  ], 10, false), /Terminal must not invent thinking/);
 });

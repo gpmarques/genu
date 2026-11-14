@@ -10,7 +10,7 @@
   "scripts": {
     "chat:resume:llama": "bun --no-env-file --no-install src/chat.ts",
     "typecheck": "bun --no-env-file --no-install ./node_modules/typescript/bin/tsc --noEmit --project tsconfig.json",
-    "test": "bun test --no-env-file --no-install ./test/application.test.ts ./test/terminal.test.ts ./test/runner.test.ts",
+    "test": "bun test --no-env-file --no-install ./test/application.test.ts ./test/terminal.test.ts ./test/host.test.ts ./test/runner.test.ts",
     "test:acceptance": "bun test --no-env-file --no-install ./test/acceptance.test.ts"
   },
   "dependencies": {

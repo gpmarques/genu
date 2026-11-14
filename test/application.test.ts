@@ -12,8 +12,8 @@ import { Type } from '@earendil-works/pi-ai';
 import type { Context } from '@earendil-works/chord';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { openApplication, isManagementFailure, type Application, type Input, type View } from '../src/application.ts';
-import { fixture, until, assertStages, isRecordedEvent, type FixtureOptions, type FixtureStep, type RecordedEvent, type PersistedEvent } from './fixtures/provider.ts';
-import { ROOT_CONVERSATION_ID as rootId, type JsonObject, type ConversationId, type TaskId, type EntryId, type SubmissionId, type SettledSubmissionRecord, type Conversation } from '@earendil-works/pi-durable';
+import { fixture, until, isRecordedEvent, type FixtureOptions, type FixtureStep, type RecordedEvent } from './fixtures/provider.ts';
+import { ROOT_CONVERSATION_ID as rootId, type JsonObject, type ConversationId, type SubmissionId, type SettledSubmissionRecord, type Conversation } from '@earendil-works/pi-durable';
 
 function hasFailureDetails(error: unknown): error is {code: unknown; requestId?: unknown; submissionId?: unknown; cause?: unknown} {
   return error !== null && typeof error === 'object' && 'code' in error;
@@ -26,75 +26,6 @@ async function open(t: TestContext, options: FixtureOptions = {}, storage = new 
   return { app, native, storage };
 }
 const input = (text: string, requestId = text, whenBusy?: Input['whenBusy']): Input => ({ text, requestId, whenBusy });
-
-function stageTrace() {
-  const hostId = 101, taskId = 9 as TaskId;
-  const initial = { hostId, at: 1, stage: 'view' as const, view: { initial: true, response: { taskId, thinking: 'saved', text: '' } } };
-  const request = { hostId, at: 2, stage: 'generation-request' as const, taskId };
-  const http = { hostId, at: 3, stage: 'http-response' as const, taskId, status: 200 };
-  const replay = { hostId, at: 4, stage: 'view' as const, view: { initial: false, response: { taskId, thinking: 'saved', text: '' } } };
-  const fresh = { hostId, at: 5, stage: 'view' as const, view: { initial: false, response: { taskId, thinking: 'saved plus new', text: '' } } };
-  const complete = { hostId, at: 6, stage: 'provider-complete' as const, taskId };
-  const persisted: PersistedEvent = { hostId, at: 7, stage: 'persisted', status: 'done', answer: 12 as EntryId };
-  const host: {hostId: number; messages: RecordedEvent[]} = { hostId, messages: [initial, request, http, replay, fresh, complete, persisted] };
-  return { host, result: { answer: { entryId: 12 as EntryId, taskId }, persisted }, initial, request, http, replay, fresh, complete, persisted };
-}
-
-test('p5-stage: changed content after the recovered request passes with the same native task', () => {
-  const { host, result } = stageTrace();
-  assert.doesNotThrow(() => assertStages(host, 0, result));
-});
-
-test('p5-stage: restored content replayed later is not fresh, even outside the since window', () => {
-  const { host, result, initial, request, http, replay, complete, persisted } = stageTrace();
-  host.messages = [initial, request, http, replay, complete, persisted];
-  assert.throws(() => assertStages(host, 1, result));
-});
-
-for (const stage of ['request', 'http', 'fresh', 'persisted'] as const) {
-  test(`p5-stage: wrong-host ${stage} cannot qualify`, () => {
-    const trace = stageTrace(), { host, result } = trace;
-    host.messages = [trace.request, trace.http, trace.fresh, trace.complete, trace.persisted]
-      .map(event => event === trace[stage] ? { ...event, hostId: 202 } : event);
-    if (stage === 'persisted') { const last = host.messages.at(-1); assert.ok(last?.stage === 'persisted'); result.persisted = last; }
-    assert.throws(() => assertStages(host, 0, result));
-  });
-}
-
-test('p5-stage: wrong-task and pre-HTTP content cannot qualify', () => {
-  const { host, result, request, http, fresh, complete, persisted } = stageTrace();
-  host.messages = [request, http, { ...fresh, view: { ...fresh.view, response: { ...fresh.view.response, taskId: 10 as TaskId } } }, complete, persisted];
-  assert.throws(() => assertStages(host, 0, result));
-  host.messages = [request, { ...fresh, at: 2.5 }, http, complete, persisted];
-  assert.throws(() => assertStages(host, 0, result));
-  host.messages = [request, { ...fresh, at: 2.5 }, http, fresh, complete, persisted];
-  assert.throws(() => assertStages(host, 0, result), 'replaying pre-HTTP content later is not new content');
-});
-
-test('p5-stage: late initial snapshots and content after provider completion cannot qualify', () => {
-  const { host, result, request, http, fresh, complete, persisted } = stageTrace();
-  host.messages = [request, http, { ...fresh, view: { ...fresh.view, initial: true } }, complete, persisted];
-  assert.throws(() => assertStages(host, 0, result));
-  host.messages = [request, http, complete, { ...fresh, at: 6.5 }, persisted];
-  assert.throws(() => assertStages(host, 0, result));
-});
-
-test('p5-stage: removing thinking without changing readable text is not fresh content', () => {
-  const { host, result, initial, request, http, replay, complete, persisted } = stageTrace();
-  initial.view.response.text = 'old answer';
-  replay.view.response = { taskId: 9 as TaskId, thinking: '', text: 'old answer' };
-  host.messages = [initial, request, http, replay, complete, persisted];
-  assert.throws(() => assertStages(host, 1, result));
-});
-
-test('p5-stage: a prior request on the same task cannot supply the current request content', () => {
-  const { host, result, request, http, replay, fresh, complete, persisted } = stageTrace();
-  const previous = [{ ...request, at: -4 }, { ...http, at: -3 }, { ...replay, at: -2 }, { ...complete, at: -1 }];
-  host.messages = [...previous, request, http, replay, complete, persisted];
-  assert.throws(() => assertStages(host, 0, result));
-  host.messages = [...previous, request, http, replay, fresh, complete, persisted];
-  assert.doesNotThrow(() => assertStages(host, 0, result));
-});
 
 test('shared-conversation-and-busy-policy', { timeout: 15000 }, async t => {
   const gate = Promise.withResolvers<void>();
@@ -768,32 +699,6 @@ test('s2: cancelled candidate and known acquisition failure preserve source and 
   assert.equal(isManagementFailure({ code: 'ModelUnavailable', message: 'fake' }), false);
 });
 
-test('s2: raw native admission retains the lane after caller cancellation', { timeout: 10000 }, async t => {
-  const storage = new MemoryStorage(), commit = storage.commit.bind(storage);
-  const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  t.after(() => release.resolve());
-  let hold = false;
-  storage.commit = async (writes, context) => {
-    if (hold && writes.some(write => write.type === 'submission')) { hold = false; reached.resolve(); await release.promise; }
-    return commit(writes, context);
-  };
-  const { app } = await open(t, {}, storage);
-  const client = await app.attach(rootId, () => {}, ctx);
-  hold = true;
-  const wait = withCancel(ctx), submitted = client.submit(input('raw receipt'), wait.context);
-  await reached.promise;
-  wait.cancel();
-  await assert.rejects(submitted, { code: 'AdmissionUncertain' });
-  let listed = false;
-  const listing = client.list(ctx).then(rows => { listed = true; return rows; });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(listed, false, 'management cannot overtake raw settlement');
-  release.resolve();
-  await listing;
-  const result = await client.submit(input('raw receipt'), ctx);
-  assert.equal(result.receipt.status, 'done');
-});
-
 for (const kind of ['selected', 'unselected-queued', 'unselected-placed', 'owned-background', 'cwd', 'extension', 'tool', 'model-tool', 'deleted-owner'] as const) {
   test(`s2: paused startup validates ${kind} before any new dispatch`, { timeout: 10000 }, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'genu-s2-preflight-'));
@@ -866,13 +771,27 @@ test('s2: cancellation during candidate acquisition discards only the candidate'
   const creating = source.create('saved candidate', view => views.push(view), command.context);
   await reached.promise;
   command.cancel();
-  await assert.rejects(creating, error => isManagementFailure(error) && error.code === 'Cancelled' &&
-    error.mutation === 'committed' && !!error.createdId && error.selection?.state === 'unchanged');
+  let createdId: ConversationId | undefined;
+  await assert.rejects(creating, error => {
+    if (!isManagementFailure(error) || error.code !== 'Cancelled' || error.mutation !== 'committed' ||
+        !error.createdId || error.selection?.state !== 'unchanged') return false;
+    createdId = error.createdId;
+    return true;
+  });
   assert.equal((await source.submit(input('still active'), ctx)).answer!.text, 'fixture answer');
   release.resolve();
+  const deadline = Date.now() + 5000;
+  while (!(await source.list(ctx)).some(row => row.id === createdId && row.deleteRefusal === null)) {
+    assert.ok(Date.now() < deadline, 'Candidate cleanup must settle within the fixture observation budget.');
+    await new Promise(resolve => setImmediate(resolve));
+  }
   assert.equal(views.length, 0);
   assert.equal(app.defaultConversationId, rootId);
-  assert.equal((await source.list(ctx)).length, 2);
+  const rows = await source.list(ctx);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.find(row => row.id === createdId), {
+    id: createdId, title: 'saved candidate', current: false, deleteRefusal: null, problems: [],
+  });
 });
 
 test('s2: concurrent opens have one winner and an independent Client remains active', { timeout: 10000 }, async t => {
@@ -1276,16 +1195,19 @@ test('s3: raw admission cannot be overtaken by delete after the private input wa
   await entered.promise;
   wait.cancel();
   await assert.rejects(submitting, { code: 'AdmissionUncertain' });
-  let settled = false;
+  let listed = false, deleted = false;
+  const listing = worker.list(ctx).then(rows => { listed = true; return rows; });
   const deleting = worker.delete({ id: rootId, title: 'Untitled' }, ctx);
-  const rejected = assert.rejects(deleting, error => isManagementFailure(error) && error.code === 'WorkPending').then(() => { settled = true; });
+  const rejected = assert.rejects(deleting, error => isManagementFailure(error) && error.code === 'WorkPending').then(() => { deleted = true; });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(settled, false, 'deletion cannot pass the held raw native admission');
+  assert.equal(listed, false, 'listing cannot pass the held raw native admission');
+  assert.equal(deleted, false, 'deletion cannot pass the held raw native admission');
   release.resolve();
-  await rejected;
-  assert.equal((await worker.list(ctx)).find(row => row.id === rootId)!.deleteRefusal, 'work_pending');
+  const [rows] = await Promise.all([listing, rejected]);
+  assert.equal(rows.find(row => row.id === rootId)!.deleteRefusal, 'work_pending');
   model.resolve();
-  await worker.submit(input('held admission'), ctx);
+  const result = await worker.submit(input('held admission'), ctx);
+  assert.equal(result.receipt.status, 'done');
   await worker.delete({ id: rootId, title: 'Untitled' }, ctx);
 });
 

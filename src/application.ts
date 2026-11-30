@@ -67,9 +67,14 @@ export interface Application {
   attach(id: ConversationId, observe: (view: View) => void, context: Context): Promise<Client>;
   close(context: Context): Promise<void>;
 }
+type DispatchPhase = 'paused' | 'running';
+type ApplicationRun = { phase: DispatchPhase } | { phase: 'closing'; beforeClose: DispatchPhase };
+type ClientPhase = 'preparing' | 'staged' | 'visible' | 'sealed' | 'ending';
+type SubmitProgress = { phase: 'admitting' } | { phase: 'waiting'; submission: Submission } |
+  { phase: 'reconciling'; submission: Submission; receipt: SettledSubmissionRecord };
 type InternalClient = {
   id: ConversationId; borrowedLifetimeContext: Context; scope: Context;
-  phase: 'staging' | 'active' | 'sealed' | 'ended'; client: Client;
+  readonly phase: ClientPhase; client: Client;
   activate(): Promise<void>; seal(): void; retitle(title: string): void;
   end(reason: ClientEnd['reason'], error?: unknown): Promise<void>;
   report(problem: NonNullable<View['problem']>): void;
@@ -108,12 +113,17 @@ async function records(harness: Harness, context: Context) {
     return rows;
   }, context);
 }
+function membership(row: ConversationRecord, saved: ConversationMetadata): 'available' | 'owned' | 'deleted' {
+  if (row.owner) return 'owned';
+  return saved.items[String(row.id)]?.deleted ? 'deleted' : 'available';
+}
 function member(rows: readonly ConversationRecord[], saved: ConversationMetadata, id: number): ConversationRecord {
   if (!validId(id)) throw new ManagedFailure('InvalidInput', 'Use a positive safe integer Conversation ID.');
   const record = rows.find(row => row.id === id);
   if (!record) throw new ManagedFailure('ConversationNotFound', 'The Conversation does not exist.');
-  if (record.owner) throw new ManagedFailure('ConversationOwned', 'Task-owned Conversations cannot be managed here.');
-  if (saved.items[String(id)]?.deleted) throw new ManagedFailure('ConversationDeleted', 'The Conversation is logically deleted. Its history remains saved.');
+  const status = membership(record, saved);
+  if (status === 'owned') throw new ManagedFailure('ConversationOwned', 'Task-owned Conversations cannot be managed here.');
+  if (status === 'deleted') throw new ManagedFailure('ConversationDeleted', 'The Conversation is logically deleted. Its history remains saved.');
   return record;
 }
 async function validateConversation(harness: Harness, id: ConversationId, models: Models, registry: Registry, context: Context) {
@@ -187,15 +197,16 @@ function answerOf(entry: EntryRecord | undefined): Answer {
 export async function openApplication({ models, registry, storage, agent }: ApplicationOptions, context: Context): Promise<Application> {
   const cleanup = withoutAbortSignal(context);
   const environments = new Map<string | undefined, NodeExecutionEnv>();
-  let harness: Harness | undefined;
+  let owner: { kind: 'storage' } | { kind: 'harness'; harness: Harness } = { kind: 'storage' };
   try {
-    harness = await Harness.open(storage, {
+    const harness = await Harness.open(storage, {
       models, registry,
       env: ({ cwd }) => {
         if (!environments.has(cwd)) environments.set(cwd, new NodeExecutionEnv({ cwd: cwd! }));
         return environments.get(cwd);
       },
     }, context);
+    owner = { kind: 'harness', harness };
     const initialInspection = await harness.inspect(context);
     const persisted = await savedMetadata(harness, context);
     const saved = persisted ?? metadataDefaults();
@@ -209,7 +220,7 @@ export async function openApplication({ models, registry, storage, agent }: Appl
       ...initialInspection.submissions.map(record => record.conversationId)]);
     for (const id of validation) {
       const ancestor = visibleAncestor(rows, id);
-      if (saved.items[String(ancestor.id)]?.deleted) {
+      if (membership(ancestor, saved) === 'deleted') {
         throw new ManagedFailure('ConversationDeleted', `Conversation ${id}: saved work belongs to a logically deleted Conversation.`);
       }
       await validateConversation(harness, id, models, registry, context);
@@ -218,7 +229,7 @@ export async function openApplication({ models, registry, storage, agent }: Appl
   } catch (primary) {
     const errors = [primary];
     try {
-      if (harness) await harness.close(cleanup);
+      if (owner.kind === 'harness') await owner.harness.close(cleanup);
       else await storage.close(cleanup); // Selected native stores have repeat-safe close, including failed open.
     } catch (error) { errors.push(error); }
     for (const env of environments.values()) {
@@ -228,57 +239,79 @@ export async function openApplication({ models, registry, storage, agent }: Appl
   }
 }
 
-function createApplication(harness: Harness, defaultConversationId: ConversationId, storage: Storage,
+function createApplication(harness: Harness, startupSelection: ConversationId, storage: Storage,
   environments: Map<string | undefined, NodeExecutionEnv>, initialInspection: HarnessInspection,
   models: Models, registry: Registry, agent: AgentChange, cleanup: Context): Application {
-  const attachments = new Set<InternalClient>();
-  const opening = new Set<Promise<unknown>>();
-  const recovering = new Set<Promise<void>>();
-  const admissions = new Set<Promise<unknown>>();
-  const pins = new Map<ConversationId, number>();
+  const resources = {
+    clients: new Set<InternalClient>(),
+    opening: new Set<Promise<unknown>>(),
+    recovering: new Set<Promise<void>>(),
+    environments,
+  };
+  const admission = {
+    tail: Promise.resolve<unknown>(undefined),
+    jobs: new Set<Promise<unknown>>(),
+    pins: new Map<ConversationId, number>(),
+  };
   const problems = new Map<ConversationId, ConversationProblem>();
   const fatalNotification = Promise.withResolvers<ManagementFailure>();
-  let admission: Promise<unknown> = Promise.resolve();
+  let run: ApplicationRun = { phase: 'paused' };
+  let closing: Promise<void> | undefined;
+  // A native or write failure can still arrive during close.
+  let fatal: ManagementFailure | undefined;
   let mutationInFlight: MutationState | undefined;
 
-  function trackJob<T>(promise: Promise<T>, collection = opening): Promise<T> {
+  function isClosing() { return run.phase === 'closing'; }
+  function trackJob<T>(promise: Promise<T>, collection = resources.opening): Promise<T> {
     collection.add(promise);
     void promise.finally(() => collection.delete(promise)).catch(() => {});
     return promise;
   }
-  function withAdmission<T>(context: Context, operation: () => Promise<T>): Promise<T> {
-    const raw = admission.then(() => {
-      if (sealed || fatal) throw new ManagedFailure('ApplicationClosed', 'The Application is closed.', fatal);
+  function admitRaw<T>(context: Context, operation: () => Promise<T>): Promise<T> {
+    const raw = admission.tail.then(() => {
+      if (isClosing() || fatal) throw new ManagedFailure('ApplicationClosed', 'The Application is closed.', fatal);
       context.abortSignal?.throwIfAborted();
       return operation();
     });
-    admission = raw.catch(() => {});
-    return trackJob(raw, admissions);
+    // A cancelled caller wait never advances the raw queue.
+    admission.tail = raw.catch(() => {});
+    return trackJob(raw, admission.jobs);
   }
-  function pin(id: ConversationId) { pins.set(id, (pins.get(id) ?? 0) + 1); }
-  function unpin(id: ConversationId) {
-    const count = pins.get(id)! - 1;
-    if (count) pins.set(id, count); else pins.delete(id);
+  function reserveTarget(id: ConversationId) { admission.pins.set(id, (admission.pins.get(id) ?? 0) + 1); }
+  function releaseTarget(id: ConversationId) {
+    const count = admission.pins.get(id)! - 1;
+    if (count) admission.pins.set(id, count); else admission.pins.delete(id);
+  }
+  function beginWrite(state: MutationState, selecting?: ConversationId) {
+    state.mutation = 'uncertain';
+    if (selecting !== undefined) state.selection = { state: 'uncertain', conversationId: selecting };
+    mutationInFlight = state;
+  }
+  function commitWrite(state: MutationState, outcome?: { createdId: ConversationId } | { selectedId: ConversationId }) {
+    state.mutation = 'committed';
+    if (!outcome) return;
+    if ('createdId' in outcome) state.createdId = outcome.createdId;
+    else {
+      startupSelection = outcome.selectedId;
+      state.selection = { state: 'committed', conversationId: outcome.selectedId };
+    }
   }
   function notifyFatal(error: unknown, state: MutationState = { mutation: 'none' }) {
     if (fatal) return;
     const problem = new ManagedFailure('HostFailed', 'Application ownership failed. Stop and reopen the saved store.', error, state);
     fatal = problem;
     fatalNotification.resolve(problem);
-    for (const client of attachments) void client.end('failed', error);
+    for (const client of resources.clients) void client.end('failed', error);
   }
   function report(id: ConversationId, value: NonNullable<View['problem']>) {
     problems.set(id, { conversationId: id, ...value });
-    for (const client of attachments) if (client.id === id) client.report(value);
+    for (const client of resources.clients) if (client.id === id) client.report(value);
   }
   for (const task of initialInspection.tasks) {
     if (task.state.kind === 'blocked') report(task.record.conversationId, { code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.' });
   }
-  const progress = withCancel(cleanup);
-  let sealed = false;
-  let started = false;
-  let closing: Promise<void> | undefined;
-  let fatal: unknown;
+
+  const recoveryScope = withCancel(cleanup);
 
   // Reports alone are not fatal. The native Session/watch termination is authoritative.
   void harness.closed.then(end => {
@@ -287,22 +320,25 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     }
   });
 
-  function startProgress() {
+  function resumeAfterDelivery() {
+    if (run.phase !== 'paused') return;
+    run = { phase: 'running' };
     harness.resume();
+    // Reopen waits on the original receipts, even outside the selected Conversation.
     for (const record of initialInspection.submissions) {
       const recovery = (async () => {
         try {
-          const submission = await harness.submission(record.id, progress.context);
+          const submission = await harness.submission(record.id, recoveryScope.context);
           if (!submission) throw failure('RecoveryFailed', 'The saved input receipt is missing.');
-          const receipt = await submission.wait(progress.context);
+          const receipt = await submission.wait(recoveryScope.context);
           if (receipt.status === 'done') {
-            if (receipt.type === 'input') answerOf(await harness.commit(tx => tx.entry(receipt.answer!), progress.context));
+            if (receipt.type === 'input') answerOf(await harness.commit(tx => tx.entry(receipt.answer!), recoveryScope.context));
             problems.delete(record.conversationId);
           } else {
             report(record.conversationId, { code: 'Unanswered', message: `Recovered input ${receipt.id} ended without an answer (${receipt.reason}).` });
           }
         } catch (error) {
-          if (!sealed) {
+          if (!isClosing()) {
             report(record.conversationId, {
               code: errorCode(error) === 'ReconciliationFailed' ? 'ReconciliationFailed' : 'RecoveryFailed',
               message: 'Saved work could not be reconciled. No input was resubmitted.',
@@ -310,24 +346,31 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           }
         }
       })();
-      recovering.add(recovery);
-      void recovery.finally(() => recovering.delete(recovery));
+      resources.recovering.add(recovery);
+      void recovery.finally(() => resources.recovering.delete(recovery));
     }
   }
 
+  function acceptsCommands(source: InternalClient) {
+    return source.phase === 'visible' && !source.scope.abortSignal?.aborted;
+  }
   function requireSource(source: InternalClient) {
-    if (source.phase !== 'active' || source.scope.abortSignal?.aborted) throw new ManagedFailure('ClientClosed', 'The Client is closed.');
+    if (!acceptsCommands(source)) throw new ManagedFailure('ClientClosed', 'The Client is closed.');
+  }
+  function unfinishedWork(inspection: HarnessInspection) {
+    return inspection.tasks.length > 0 || inspection.submissions.length > 0;
   }
   function deleteRefusal(source: InternalClient, id: ConversationId, startupId: number, inspection?: HarnessInspection): DeleteRefusal | null {
     if (id === source.id) return 'current';
     if (id === startupId) return 'startup_selected';
-    if ([...attachments].some(client => client.id === id && client.phase !== 'staging')) return 'attached';
-    if (pins.has(id)) return 'opening';
-    return inspection && (inspection.tasks.length || inspection.submissions.length) ? 'work_pending' : null;
+    // Preparation is protected by its pin. Ending Clients stay attached until their joins finish.
+    if ([...resources.clients].some(client => client.id === id && client.phase !== 'preparing' && client.phase !== 'staged')) return 'attached';
+    if (admission.pins.has(id)) return 'opening';
+    return inspection && unfinishedWork(inspection) ? 'work_pending' : null;
   }
   async function list(source: InternalClient, context: Context): Promise<readonly ConversationSummary[]> {
     try {
-      return await awaitWithContext(withAdmission(context, async () => {
+      return await awaitWithContext(admitRaw(context, async () => {
         requireSource(source);
         const saved = await metadata(harness, context);
         const rows = await records(harness, context);
@@ -336,7 +379,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         for (const task of inspection.tasks) if (task.state.kind === 'blocked') currentProblems.set(task.record.conversationId, {
           conversationId: task.record.conversationId, code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.',
         });
-        return rows.filter(row => !row.owner && !saved.items[String(row.id)]?.deleted).map(row => ({
+        return rows.filter(row => membership(row, saved) === 'available').map(row => ({
           id: row.id, title: saved.items[String(row.id)]?.title ?? 'Untitled', current: row.id === source.id,
           deleteRefusal: deleteRefusal(source, row.id, saved.selectedId, inspection),
           problems: [...currentProblems.values()].filter(problem => visibleAncestor(rows, problem.conversationId).id === row.id),
@@ -350,10 +393,10 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
   }
 
   function changeMetadata(source: InternalClient, change: { kind: 'rename' | 'delete'; id: number; title: string }, context: Context): Promise<ConversationInfo> {
-    if (source.phase !== 'active' || source.scope.abortSignal?.aborted) return Promise.reject(new ManagedFailure('ClientClosed', 'The Client is closed.'));
+    if (!acceptsCommands(source)) return Promise.reject(new ManagedFailure('ClientClosed', 'The Client is closed.'));
     const state: MutationState = { mutation: 'none' };
     const operation = withAbortSignal(source.scope.abortSignal!, context);
-    const job = trackJob(withAdmission(operation, async () => {
+    const job = trackJob(admitRaw(operation, async () => {
       requireSource(source);
       if (typeof change.title !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(change.title)) {
         throw new ManagedFailure('InvalidInput', 'Use a nonempty single-line title without control characters.');
@@ -372,14 +415,14 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         // Fixed built-ins/CodingTools, one healthy owner, no escaped native handles or registry mutation.
         // Arbitrary custom post-terminal work invalidates this predicate; this is not universal native quiescence.
         const inspection = await harness.inspect(operation);
-        if (inspection.tasks.length || inspection.submissions.length) {
+        if (unfinishedWork(inspection)) {
           throw new ManagedFailure('WorkPending', 'Saved work is unfinished in this store. No Conversation was logically deleted.');
         }
       }
       requireSource(source);
       operation.abortSignal?.throwIfAborted();
       if (change.kind === 'delete' || previous !== title) {
-        state.mutation = 'uncertain'; mutationInFlight = state;
+        beginWrite(state);
         try {
           await harness.commit(async tx => {
             const doc = await tx.doc(ConversationMetadataDoc);
@@ -388,14 +431,14 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
             if (change.kind === 'delete') doc.items[key].deleted = true;
             else doc.items[key].title = title;
           }, withoutAbortSignal(operation));
-          state.mutation = 'committed';
+          commitWrite(state);
         } catch (cause) {
           notifyFatal(cause, state);
           throw new ManagedFailure('HostFailed', 'Conversation metadata settlement is uncertain. Stop and reopen the saved store.', cause, state);
         } finally { mutationInFlight = undefined; }
       }
       if (change.kind === 'rename') {
-        for (const client of attachments) if (client.id === row.id) client.retitle(title);
+        for (const client of resources.clients) if (client.id === row.id) client.retitle(title);
       }
       return { id: row.id, title };
     }).catch(cause => {
@@ -415,16 +458,15 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     const operation = withCancel(withAbortSignal(source.scope.abortSignal!, context));
     let candidate: InternalClient | undefined;
     let target: ConversationId | undefined;
-    let selected = false;
     const job = trackJob((async () => {
       try {
         if (typeof observe !== 'function') throw new ManagedFailure('InvalidInput', 'An observer function is required.');
-        target = await withAdmission(operation.context, async () => {
+        target = await admitRaw(operation.context, async () => {
           requireSource(source);
           const saved = await metadata(harness, operation.context);
           if (id !== undefined) {
             const row = member(await records(harness, operation.context), saved, id);
-            pin(row.id); return row.id;
+            reserveTarget(row.id); return row.id;
           }
           if (title !== undefined && (typeof title !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title))) {
             throw new ManagedFailure('InvalidInput', 'Use a single-line title without control characters.');
@@ -432,8 +474,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           const name = title?.trim() || 'Untitled';
           if (!safeText(name)) throw new ManagedFailure('InvalidInput', 'Use a single-line title without control characters.');
           operation.context.abortSignal?.throwIfAborted();
-          state.mutation = 'uncertain';
-          mutationInFlight = state;
+          beginWrite(state);
           let created: Conversation;
           try {
             created = await harness.createConversation({ ownership: { kind: 'ownerless' }, agent,
@@ -444,13 +485,13 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
             }, withoutAbortSignal(operation.context));
           } catch (cause) { notifyFatal(cause, state); throw new ManagedFailure('SelectionUncertain', 'Conversation creation settlement is uncertain. Do not retry automatically.', cause, state); }
           mutationInFlight = undefined;
-          state.mutation = 'committed'; state.createdId = created.id;
-          pin(created.id); return created.id;
+          commitWrite(state, { createdId: created.id });
+          reserveTarget(created.id); return created.id;
         });
         candidate = await prepareClient(target, observe, source.borrowedLifetimeContext, operation.context);
-        await withAdmission(operation.context, async () => {
+        await admitRaw(operation.context, async () => {
           requireSource(source);
-          if (candidate!.phase !== 'staging' || candidate!.scope.abortSignal?.aborted || !pins.has(target!)) {
+          if (candidate!.phase !== 'staged' || candidate!.scope.abortSignal?.aborted || !admission.pins.has(target!)) {
             throw new ManagedFailure('ClientClosed', 'The candidate Client closed before selection.');
           }
           const saved = await metadata(harness, operation.context);
@@ -458,8 +499,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           candidate!.retitle(saved.items[String(target)]?.title ?? 'Untitled');
           operation.context.abortSignal?.throwIfAborted();
           if (saved.selectedId !== target) {
-            state.mutation = 'uncertain'; state.selection = { state: 'uncertain', conversationId: target! };
-            mutationInFlight = state;
+            beginWrite(state, target!);
             try {
               await harness.commit(async tx => { const doc = await tx.doc(ConversationMetadataDoc); doc.selectedId = target!; }, withoutAbortSignal(operation.context));
             } catch (cause) {
@@ -468,15 +508,13 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
             }
           }
           mutationInFlight = undefined;
-          defaultConversationId = target!;
-          state.mutation = 'committed'; state.selection = { state: 'committed', conversationId: target! };
-          selected = true;
+          commitWrite(state, { selectedId: target! });
           source.seal();
         });
         // The lane owns only admission. Joining source waits here cannot block other Clients.
         try { await source.end('detached'); }
         catch (cause) { notifyFatal(cause, state); throw new ManagedFailure('HostFailed', 'Selection committed, but the previous Client could not close.', cause, state); }
-        if (sealed || candidate.scope.abortSignal?.aborted) throw new ManagedFailure('Cancelled', 'Selection committed, but the replacement lifetime ended.', undefined, state);
+        if (isClosing() || candidate.scope.abortSignal?.aborted) throw new ManagedFailure('Cancelled', 'Selection committed, but the replacement lifetime ended.', undefined, state);
         await candidate.activate();
         return candidate.client;
       } catch (cause) {
@@ -491,17 +529,18 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           observerFailed = (await candidate.client.closed).reason === 'observer_failed';
         }
         if (isManagementFailure(cause)) throw new ManagedFailure(cause.code, cause.message, cause.cause, state);
-        if (source.phase !== 'active' && !context.abortSignal?.aborted && !selected && !sealed && !fatal) {
+        const selected = state.selection?.state === 'committed';
+        if (source.phase !== 'visible' && !context.abortSignal?.aborted && !selected && !isClosing() && !fatal) {
           throw new ManagedFailure('ClientClosed', 'The source Client is closed.', cause, state);
         }
-        if (operation.context.abortSignal?.aborted || sealed) throw new ManagedFailure('Cancelled', 'Conversation opening was cancelled.', cause, state);
+        if (operation.context.abortSignal?.aborted || isClosing()) throw new ManagedFailure('Cancelled', 'Conversation opening was cancelled.', cause, state);
         if (selected && !observerFailed) notifyFatal(cause, state);
         if (errorCode(cause) === 'ENOENT' || errorCode(cause) === 'ENOTDIR') {
           throw new ManagedFailure('WorkingDirectoryUnavailable', 'The saved working directory is unavailable.', cause, state);
         }
         throw new ManagedFailure('HostFailed', selected ? 'Selection committed, but handover failed.' : 'The Conversation could not be opened.', cause, state);
       } finally {
-        if (target !== undefined) unpin(target);
+        if (target !== undefined) releaseTarget(target);
         operation.cancel();
       }
     })());
@@ -512,29 +551,27 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
   }
 
   async function prepareClient(id: ConversationId, observe: (view: View) => void, borrowed: Context, operationContext: Context): Promise<InternalClient> {
-    if (sealed || fatal) throw failure('ApplicationClosed', 'The Application is closed.', fatal);
+    if (isClosing() || fatal) throw failure('ApplicationClosed', 'The Application is closed.', fatal);
     if (typeof observe !== 'function') throw new TypeError('An observer function is required.');
     const child = withCancel(borrowed);
     const waits = new Set<ReturnType<typeof withCancel>>();
     const work = new Set<Promise<unknown>>();
     const closed = Promise.withResolvers<ClientEnd>();
-    let active = true;
-    let visible = false;
+    let phase: ClientPhase = 'preparing';
     const stage = withCancel(operationContext.abortSignal ? withAbortSignal(operationContext.abortSignal, child.context) : child.context);
-    let watch: ConversationWatch | undefined;
-    let lane: Promise<unknown> = Promise.resolve();
+    const delivery: { watch?: ConversationWatch; tail: Promise<unknown> } = { tail: Promise.resolve() };
     let ending: Promise<void> | undefined;
+    const projection: { frame?: ConversationView; answer?: Answer; problem?: View['problem']; replayFloor: number } = {
+      replayFloor: 0, problem: problems.get(id),
+    };
     let revision = 0;
-    let current: ConversationView | undefined;
-    let completed: Answer | undefined;
-    let startupFloor = 0;
-    let problem: View['problem'] = problems.get(id);
     let conversation: Conversation | undefined;
     let titleForClient = 'Untitled';
 
+    function acceptsWatchWork() { return phase !== 'sealed' && phase !== 'ending'; }
     function enqueue<T>(operation: () => T | Promise<T>): Promise<T | undefined> {
-      const result = lane.then(() => active ? operation() : undefined);
-      lane = result.catch(() => {});
+      const result = delivery.tail.then(() => acceptsWatchWork() ? operation() : undefined);
+      delivery.tail = result.catch(() => {});
       return result;
     }
     function track<T>(promise: Promise<T>): Promise<T> {
@@ -544,22 +581,22 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     }
     function end(reason: ClientEnd['reason'], error?: unknown): Promise<void> {
       if (ending) return ending;
-      active = false; // Seal delivery before cancellation, since native stop does not join callbacks.
-      internal.phase = 'ended';
+      phase = 'ending'; // Seal delivery before cancellation, since native stop does not join callbacks.
       child.context.abortSignal!.removeEventListener('abort', onAbort);
+      stage.context.abortSignal!.removeEventListener('abort', onStageAbort);
       child.cancel();
       for (const wait of waits) wait.cancel();
-      const stopped = Promise.resolve().then(() => watch?.stop());
+      const stopped = Promise.resolve().then(() => delivery.watch?.stop());
       ending = (async () => {
         const errors: unknown[] = [];
         try { await stopped; } catch (error) { errors.push(error); }
         await Promise.allSettled([...work]);
-        await lane;
-        current = undefined;
-        completed = undefined;
-        watch = undefined;
+        await delivery.tail;
+        projection.frame = undefined;
+        projection.answer = undefined;
+        delivery.watch = undefined;
         conversation = undefined;
-        attachments.delete(internal);
+        resources.clients.delete(internal);
         closed.resolve({ reason, ...(error === undefined ? {} : { error }) });
         if (errors.length) throw combined(errors, 'Client cleanup failed.');
       })();
@@ -567,7 +604,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       return ending;
     }
     const internal: InternalClient = {
-      id, borrowedLifetimeContext: borrowed, scope: child.context, phase: 'staging',
+      id, borrowedLifetimeContext: borrowed, scope: child.context,
+      get phase() { return phase; },
       client: {
         conversationId: id, closed: closed.promise,
         list: context => list(internal, context),
@@ -580,34 +618,36 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       },
       async activate() {
         await enqueue(() => {
-          if (internal.phase !== 'staging' || sealed) throw new ManagedFailure('ClientClosed', 'The candidate Client is closed.');
-          visible = true; internal.phase = 'active'; deliver(true);
+          if (phase !== 'staged' || isClosing()) throw new ManagedFailure('ClientClosed', 'The candidate Client is closed.');
+          phase = 'visible';
+          deliver(true);
         });
-        if (!active) throw new ManagedFailure('ClientClosed', 'The candidate Client ended before activation.');
-        if (!started) { started = true; startProgress(); }
+        if (!acceptsWatchWork()) throw new ManagedFailure('ClientClosed', 'The candidate Client ended before activation.');
+        resumeAfterDelivery();
       },
-      seal() { active = false; visible = false; internal.phase = 'sealed'; },
+      seal() { if (phase === 'visible') phase = 'sealed'; },
       retitle(title) { titleForClient = title; },
       end, report(value) {
-        void enqueue(() => { problem = value; deliver(); }).catch(error => { void end('failed', error); });
+        void enqueue(() => { projection.problem = value; deliver(); }).catch(error => { void end('failed', error); });
       },
     };
-    attachments.add(internal);
+    resources.clients.add(internal);
     function onAbort() { void end('detached'); }
     child.context.abortSignal!.addEventListener('abort', onAbort, { once: true });
     function onStageAbort() { void end('detached'); }
     stage.context.abortSignal!.addEventListener('abort', onStageAbort, { once: true });
 
     function deliver(initial = false) {
-      if (!active || !visible) return;
+      if (phase !== 'visible') return;
+      const { frame, answer, problem } = projection;
       // These built-in document kinds are validated and owned by the native Harness.
-      const live = current?.docs['pi.live'] as LiveState | undefined;
+      const live = frame?.docs['pi.live'] as LiveState | undefined;
       const taskId = live?.run?.taskId;
       const message = live?.generation ? live.generation.message : live?.tools
-        ? current!.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId)
+        ? frame!.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId)
           ?.model?.find(message => message.role === 'assistant')
         : undefined;
-      const response = taskId && (!completed || taskId > completed.taskId) ? {
+      const response = taskId && (!answer || taskId > answer.taskId) ? {
         taskId,
         thinking: (message?.content ?? [])
           .filter((part): part is Extract<typeof part, {type: 'thinking'}> => part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string')
@@ -621,8 +661,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       const view = {
         conversation: { id, title: titleForClient },
         initial, revision: ++revision,
-        pending: !!live?.run || !!(current?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
-        ...(response ? { response } : {}), ...(completed ? { completed } : {}),
+        pending: !!live?.run || !!(frame?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
+        ...(response ? { response } : {}), ...(answer ? { completed: answer } : {}),
         ...(problem ? { problem } : {}),
       };
       try {
@@ -637,8 +677,11 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       }
     }
 
-    async function project(frame: ConversationView, initial: boolean) {
-      current = frame;
+    function isNewAnswer(entryId: EntryId) {
+      return !projection.answer || entryId > projection.answer.entryId;
+    }
+    async function projectFrame(frame: ConversationView, initial: boolean) {
+      projection.frame = frame;
       const pending = !!(frame.docs['pi.live'] as LiveState | undefined)?.run || !!(frame.docs['pi.inbox'] as InboxState | undefined)?.items?.length;
       // A handoff can remove the answer from active context. The frame's history cutoff still excludes future answers.
       const through = frame.entries.reduce((last, entry) => Math.max(last, entry.id), 0);
@@ -655,25 +698,26 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         }
         cursor = page.next;
       } while (cursor);
-      if (initial && pending) startupFloor = candidate?.answer ?? 0;
+      if (initial && pending) projection.replayFloor = candidate?.answer ?? 0;
       if (latestInput?.status === 'unanswered' && !pending) {
-        problem = { code: 'Unanswered', message: `Input ${latestInput.id} ended without an answer (${latestInput.reason}).` };
+        projection.problem = { code: 'Unanswered', message: `Input ${latestInput.id} ended without an answer (${latestInput.reason}).` };
       }
-      if (candidate && candidate.answer > startupFloor && (!completed || candidate.answer > completed.entryId)) {
-        completed = answerOf(frame.entries.find(entry => entry.id === candidate.answer) ??
+      if (candidate && candidate.answer > projection.replayFloor && isNewAnswer(candidate.answer)) {
+        projection.answer = answerOf(frame.entries.find(entry => entry.id === candidate.answer) ??
           await harness.commit(tx => tx.entry(candidate.answer), child.context));
       }
       if (initial) {
-        const inspection = started ? await harness.inspect(child.context) : initialInspection;
+        const dispatch = run.phase === 'closing' ? run.beforeClose : run.phase;
+        const inspection = dispatch === 'running' ? await harness.inspect(child.context) : initialInspection;
         if (inspection.tasks.some(task => task.record.conversationId === id && task.state.kind === 'blocked')) {
-          problem = { code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.' };
+          projection.problem = { code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.' };
         }
       }
       deliver(initial);
     }
 
     async function submit(input: Input, waitContext: Context): Promise<Result> {
-      if (!active || internal.phase !== 'active' || sealed || fatal) throw failure('AttachmentClosed', 'The attachment is closed.', fatal);
+      if (phase !== 'visible' || isClosing() || fatal) throw failure('AttachmentClosed', 'The attachment is closed.', fatal);
       if (!input || typeof input.text !== 'string' || !input.text.trim() ||
           typeof input.requestId !== 'string' || !input.requestId.trim()) {
         throw new TypeError('Nonempty text and requestId are required.');
@@ -684,46 +728,44 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       waitContext.abortSignal?.throwIfAborted();
       const wait = withCancel(withAbortSignal(child.context.abortSignal!, waitContext));
       waits.add(wait);
-      let submission: Submission | undefined;
+      let progress: SubmitProgress = { phase: 'admitting' };
       try {
-        try {
-          const native = conversation!;
-          const raw = withAdmission(wait.context, async () => {
-            requireSource(internal);
-            const saved = await metadata(harness, withoutAbortSignal(wait.context));
-            member(await records(harness, withoutAbortSignal(wait.context)), saved, id);
-            requireSource(internal);
-            return native.submit({
-              type: 'input', content: input.text, requestId: input.requestId,
-              whenBusy: input.whenBusy ?? 'followUp',
-            }, withoutAbortSignal(wait.context));
-          });
-          submission = await awaitWithContext(raw, wait.context);
-        } catch (cause) {
+        const native = conversation!;
+        const raw = admitRaw(wait.context, async () => {
+          requireSource(internal);
+          const saved = await metadata(harness, withoutAbortSignal(wait.context));
+          member(await records(harness, withoutAbortSignal(wait.context)), saved, id);
+          requireSource(internal);
+          return native.submit({
+            type: 'input', content: input.text, requestId: input.requestId,
+            whenBusy: input.whenBusy ?? 'followUp',
+          }, withoutAbortSignal(wait.context));
+        });
+        const submission = await awaitWithContext(raw, wait.context);
+        progress = { phase: 'waiting', submission };
+        const settled = await submission.wait(wait.context);
+        progress = { phase: 'reconciling', submission, receipt: settled };
+        const result = await enqueue(async () => {
+          const answer = settled.status === 'done'
+            ? answerOf(await harness.commit(tx => tx.entry(settled.answer!), wait.context)) : undefined;
+          if (answer && isNewAnswer(answer.entryId)) projection.answer = answer;
+          if (!answer) projection.problem = { code: 'Unanswered', message: `Input ${settled.id} ended without an answer (${'reason' in settled ? settled.reason : undefined}).` };
+          deliver();
+          return { receipt: settled, ...(answer ? { answer } : {}) };
+        });
+        if (!result) throw failure('SubmissionWaitFailed', 'The admitted input wait ended after detach.', undefined,
+          { requestId: input.requestId, submissionId: submission.id });
+        return result;
+      } catch (cause) {
+        if (progress.phase === 'admitting') {
           if (cause instanceof ConversationBusy) throw cause;
           throw failure('AdmissionUncertain', 'Input admission is uncertain. Do not resubmit automatically.', cause,
             { requestId: input.requestId });
         }
-        let receipt: SettledSubmissionRecord | undefined;
-        try {
-          const settled = receipt = await submission.wait(wait.context);
-          const result = await enqueue(async () => {
-            const answer = settled.status === 'done'
-              ? answerOf(await harness.commit(tx => tx.entry(settled.answer!), wait.context)) : undefined;
-            if (answer && (!completed || answer.entryId > completed.entryId)) completed = answer;
-            if (!answer) problem = { code: 'Unanswered', message: `Input ${settled.id} ended without an answer (${'reason' in settled ? settled.reason : undefined}).` };
-            deliver();
-            return { receipt: settled, ...(answer ? { answer } : {}) };
-          });
-          if (!result) throw failure('SubmissionWaitFailed', 'The admitted input wait ended after detach.', undefined,
-            { requestId: input.requestId, submissionId: submission.id });
-          return result;
-        } catch (cause) {
-          if (errorCode(cause) === 'ReconciliationFailed' || errorCode(cause) === 'SubmissionWaitFailed' ||
-              (receipt && !wait.context.abortSignal!.aborted)) throw cause;
-          throw failure('SubmissionWaitFailed', 'The admitted input is no longer being awaited by this Client.', cause,
-            { requestId: input.requestId, submissionId: submission.id });
-        }
+        if (errorCode(cause) === 'ReconciliationFailed' || errorCode(cause) === 'SubmissionWaitFailed' ||
+            (progress.phase === 'reconciling' && progress.receipt && !wait.context.abortSignal!.aborted)) throw cause;
+        throw failure('SubmissionWaitFailed', 'The admitted input is no longer being awaited by this Client.', cause,
+          { requestId: input.requestId, submissionId: progress.submission.id });
       } finally {
         waits.delete(wait);
         wait.cancel();
@@ -735,17 +777,18 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       conversation = await validateConversation(harness, id, models, registry, stage.context);
       titleForClient = (await metadata(harness, stage.context)).items[String(id)]?.title ?? 'Untitled';
       const acquired = await conversation.watch(child.context);
-      if (!active) { await acquired.stop(); throw new ManagedFailure('ClientClosed', 'The candidate closed during acquisition.'); }
-      watch = acquired;
-      const first = watch.value;
-      await enqueue(() => project(first, true));
+      if (!acceptsWatchWork()) { await acquired.stop(); throw new ManagedFailure('ClientClosed', 'The candidate closed during acquisition.'); }
+      delivery.watch = acquired;
+      const first = acquired.value;
+      await enqueue(() => projectFrame(first, true));
       stage.context.abortSignal!.throwIfAborted();
-      if (!active || sealed) throw failure('AttachmentClosed', 'The attachment closed while opening.');
-      watch.start(frame => enqueue(() => project(frame, false)).catch(error => { void end('failed', error); }));
-      void watch.closed.then(outcome => {
-        if (!active) return;
+      if (!acceptsWatchWork() || isClosing()) throw failure('AttachmentClosed', 'The attachment closed while opening.');
+      acquired.start(frame => enqueue(() => projectFrame(frame, false)).catch(error => { void end('failed', error); }));
+      void acquired.closed.then(outcome => {
+        if (!acceptsWatchWork()) return;
         void end(outcome.reason === 'session_closed' ? 'host_closed' : 'failed', 'error' in outcome ? outcome.error : undefined);
       });
+      if (phase === 'preparing') phase = 'staged';
       return internal;
     } catch (error) {
       await end('failed', error);
@@ -757,43 +800,45 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
   }
 
   return {
-    get defaultConversationId() { return defaultConversationId; },
+    get defaultConversationId() { return startupSelection; },
     failure: fatalNotification.promise,
     attach(id, observe, context) {
       return trackJob((async () => {
         let candidate: InternalClient | undefined;
-        const target = await withAdmission(context, async () => {
+        const target = await admitRaw(context, async () => {
           const row = member(await records(harness, context), await metadata(harness, context), id);
-          pin(row.id); return row.id;
+          reserveTarget(row.id); return row.id;
         });
         try {
           candidate = await prepareClient(target, observe, context, context);
           await candidate.activate();
           return candidate.client;
         } catch (error) { if (candidate) await candidate.end('failed', error); throw error; }
-        finally { unpin(target); }
+        finally { releaseTarget(target); }
       })());
     },
     close(_context) {
       if (closing) return closing;
-      sealed = true;
-      progress.cancel();
-      const ends = [...attachments].map(client => client.end('host_closed'));
-      // Begin native shutdown before joining any work that can need it to finish.
-      const nativeClose = harness.close(cleanup);
-      void nativeClose.catch(() => {});
-      closing = (async () => {
+      const completion = Promise.withResolvers<void>();
+      closing = completion.promise; // Abort listeners can call close synchronously.
+      if (run.phase !== 'closing') run = { phase: 'closing', beforeClose: run.phase };
+      void (async () => {
+        recoveryScope.cancel();
+        const ends = [...resources.clients].map(client => client.end('host_closed'));
+        // Begin native shutdown before joining any work that can need it to finish.
+        const nativeClose = harness.close(cleanup);
+        void nativeClose.catch(() => {});
         const errors: unknown[] = [];
         const joined = await Promise.allSettled(ends);
         for (const end of joined) if (end.status === 'rejected') errors.push(end.reason);
-        await Promise.allSettled([...opening, ...admissions, ...recovering]);
+        await Promise.allSettled([...resources.opening, ...admission.jobs, ...resources.recovering]);
         try { await nativeClose; } catch (error) { errors.push(error); }
-        for (const env of environments.values()) {
+        for (const env of resources.environments.values()) {
           try { await env.cleanup(cleanup); } catch (error) { errors.push(error); }
         }
-        environments.clear();
+        resources.environments.clear();
         if (errors.length) throw combined(errors, 'Application cleanup failed.');
-      })();
+      })().then(completion.resolve, completion.reject);
       return closing;
     },
   };

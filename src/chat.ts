@@ -160,13 +160,23 @@ export async function loadHostModels(launchCwd: string, environment: NodeJS.Proc
   }
 }
 
+type HostStore = { phase: 'unopened' | 'transferred' } |
+  { phase: 'owned'; storage: Storage; context: Context } |
+  { phase: 'running'; application: Application; context: Context } |
+  { phase: 'closing'; result: Promise<void> };
+
 async function main() {
-  let context: Context | undefined;
-  let storage: Storage | undefined;
-  let transferred = false;
-  let application: Application | undefined;
+  let store: HostStore = { phase: 'unopened' };
   let applicationDiagnostic: ((error: unknown) => string | undefined) | undefined;
   const errors: unknown[] = [];
+  function startClose() {
+    if (store.phase === 'running') {
+      const result = store.application.close(store.context);
+      store = { phase: 'closing', result };
+      void result.catch(() => {});
+    }
+    return store.phase === 'closing' ? store.result : undefined;
+  }
   try {
     if (process.versions.bun !== '1.4.4') {
       process.stderr.write('genu requires Bun 1.4.4.\n');
@@ -186,29 +196,26 @@ async function main() {
       const { openApplication } = applicationModule;
       applicationDiagnostic = applicationModule.applicationDiagnostic;
       const { runTerminal } = await import('./terminal.ts');
-      context = BACKGROUND_CONTEXT;
+      const context = BACKGROUND_CONTEXT;
       const registry = createRegistry();
       registry.install(CodingTools);
       const project = fileURLToPath(new URL('..', import.meta.url));
       const stateDir = resolve(process.env.CHAT_DATA_DIR || join(project, '.genu'));
       await mkdir(stateDir, { recursive: true });
       // Operating precondition: only one running genu instance uses this store. No cross-process guard.
-      storage = await openNodeSqliteStorage(join(stateDir, 'state.sqlite'));
-      transferred = true;
-      application = await openApplication({ models, registry, storage, agent }, context);
+      store = { phase: 'owned', storage: await openNodeSqliteStorage(join(stateDir, 'state.sqlite')), context };
+      const { storage } = store;
+      // Application owns cleanup even if opening fails.
+      store = { phase: 'transferred' };
+      const application = await openApplication({ models, registry, storage, agent }, context);
+      store = { phase: 'running', application, context };
       const terminal = withCancel(context);
-      const owned = application;
-      let stopping: Promise<void> | undefined;
-      function startClose() {
-        stopping ??= owned.close(BACKGROUND_CONTEXT);
-        void stopping.catch(() => {});
-      }
-      void owned.failure.then(error => {
+      void application.failure.then(error => {
         errors.push(error);
         terminal.cancel();
         startClose();
       });
-      try { await runTerminal(owned, { input: process.stdin, output: process.stdout }, terminal.context, startClose); }
+      try { await runTerminal(application, { input: process.stdin, output: process.stdout }, terminal.context, startClose); }
       finally {
         terminal.cancel();
         startClose();
@@ -217,8 +224,11 @@ async function main() {
   } catch (error) { errors.push(error); }
   finally {
     try {
-      if (application && context) await application.close(context);
-      else if (storage && !transferred && context) await storage.close(context);
+      if (store.phase === 'owned') await store.storage.close(store.context);
+      else {
+        const closing = startClose();
+        if (closing) await closing;
+      }
     } catch (error) { errors.push(error); }
   }
   if (errors.length) {

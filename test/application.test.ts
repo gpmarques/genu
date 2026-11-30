@@ -54,6 +54,46 @@ test('shared-conversation-and-busy-policy', { timeout: 15000 }, async t => {
   await b.detach();
 });
 
+test('shutdown during initial projection shares close and stops the watch once', { timeout: 10000 }, async t => {
+  const storage = new MemoryStorage(), scan = storage.scanSubmissions.bind(storage);
+  const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  let reentrantClose: Promise<void> | undefined;
+  storage.scanSubmissions = async (...args) => {
+    const page = await scan(...args);
+    if (args[0].conversationId === rootId) {
+      args[3].abortSignal!.addEventListener('abort', () => { reentrantClose = app.close(ctx); }, { once: true });
+      reached.resolve();
+      await release.promise;
+    }
+    return page;
+  };
+  let watchStops = 0;
+  const originalOpen = Harness.open;
+  t.mock.method(Harness, 'open', async (...args: Parameters<typeof originalOpen>) => {
+    const harness = await originalOpen(...args), get = harness.conversation.bind(harness);
+    harness.conversation = async (...args) => {
+      const conversation = await get(...args);
+      if (!conversation) return conversation;
+      const watch = conversation.watch.bind(conversation);
+      conversation.watch = async context => {
+        const handle = await watch(context), stop = handle.stop.bind(handle);
+        handle.stop = () => { watchStops++; return stop(); };
+        return handle;
+      };
+      return conversation;
+    };
+    return harness;
+  });
+  const { app } = await open(t, {}, storage);
+  const rejected = assert.rejects(app.attach(rootId, () => {}, ctx), { name: 'AbortError' });
+  await reached.promise;
+  const closing = app.close(ctx);
+  release.resolve();
+  await Promise.all([closing, reentrantClose, rejected]);
+  assert.deepEqual({ sharedClose: reentrantClose === closing, watchStops }, { sharedClose: true, watchStops: 1 });
+});
+
 test('detach-render-and-wait-isolation', { timeout: 15000 }, async t => {
   const gate = Promise.withResolvers<void>();
   const { app, native } = await open(t, { reply: () => [{ text: 'survived', gate: gate.promise }] });

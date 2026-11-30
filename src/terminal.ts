@@ -12,24 +12,29 @@ export type TerminalStreams = {
   input: NodeJS.ReadableStream & { isTTY?: boolean };
   output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
 };
-type Segment = { thinking: string; text: string; tools: Map<string, string>; finalId?: Answer['entryId'] };
+type TaskOffsets = { thinking: string; text: string; tools: Map<string, string>; finalEntry?: Answer['entryId'] };
+type Line = { phase: 'closed'; label?: undefined } | { phase: 'prefixed' | 'open'; label: string | undefined };
+type Foreground = 'idle' | 'command' | 'answer';
+type Observations = { phase: 'active'; active: object } | { phase: 'staging'; active: object; candidate: object };
+type Readiness = { phase: 'waiting' | 'sawIdle'; latch: PromiseWithResolvers<void> };
+type WriterPhase = 'accepting' | 'draining' | 'aborted' | 'released';
 
 // Pending I/O keeps only this guard after Terminal releases its application/display state.
 function outputWriter(output: TerminalStreams['output'], notify: ((error: unknown) => void) | undefined) {
   let pending = 0;
-  let released = false;
-  let stopped = false;
+  let phase: WriterPhase = 'accepting';
   const onError = (error: unknown) => notify?.(error);
   output.on('error', onError);
   function writeNative(text: string | Uint8Array, callback: (error?: Error | null) => void) {
-    if (stopped) { callback(); return; }
+    if (phase === 'aborted' || phase === 'released') { callback(); return; }
     pending++;
     function written(error?: unknown) {
       if (error) onError(error);
       pending--;
       // Keep the original thrown value at the Node callback seam, without replacing its identity.
       callback?.(error as Error | null | undefined);
-      if (released && pending === 0) setImmediate(() => output.removeListener('error', onError));
+      // The borrowed stream can still emit this write's error after invoking its callback.
+      if (phase === 'released' && pending === 0) setImmediate(() => output.removeListener('error', onError));
     }
     try { output.write(text, written); }
     catch (error) { written(error); }
@@ -38,13 +43,15 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
   const forwarding = new Writable({ write(chunk, _encoding, callback) { writeNative(chunk, callback); } });
   forwarding.on('error', onError);
   function write(text: string | Uint8Array) {
-    if (stopped) return;
-    forwarding.write(text);
+    if (phase === 'accepting') forwarding.write(text);
   }
+  function abort() { phase = 'aborted'; }
   return {
     write,
-    stop() { stopped = true; },
+    abort,
     drain() {
+      // The last newline can synchronously abort before this call.
+      if (phase === 'accepting') phase = 'draining';
       const drained = finished(forwarding, { cleanup: true });
       void drained.catch(() => {});
       forwarding.end();
@@ -61,12 +68,12 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
       stream.once('close', () => stream.removeListener('error', onError));
       return stream;
     },
-    async finish() {
-      stopped = true;
+    async release() {
+      abort();
       // Observe errors already due this event turn, never wait for a blocked write callback.
       await new Promise(resolve => setImmediate(resolve));
       notify = undefined;
-      released = true;
+      phase = 'released';
       if (pending === 0) output.removeListener('error', onError);
     },
   };
@@ -78,29 +85,26 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
 export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context, onStop?: () => void): Promise<void> {
   const local = withCancel(context);
   const signal = local.context.abortSignal!;
-  const segments = new Map<TaskId, Segment>();
-  let completedId = 0;
-  let currentTask: TaskId | undefined;
-  let ownWait = false;
-  let commandWait = false;
-  let lineOpen = false;
-  let label: string | undefined;
-  let ready = Promise.withResolvers<void>();
-  let readyResolved = false;
-  void ready.promise.catch(() => {});
+  const offsets = new Map<TaskId, TaskOffsets>();
+  let completedThrough = 0;
+  let visibleTask: TaskId | undefined;
+  let line: Line = { phase: 'closed' };
+  let foreground: Foreground = 'idle';
+  let readiness = newReadiness();
   let attachment: Client | undefined;
-  let activeToken = {};
-  let pendingToken: object | undefined;
+  const initialToken = {};
+  let observations: Observations = { phase: 'active', active: initialToken };
   let clientFailure: unknown;
   let outputFailure: unknown;
   let primary: unknown;
   let reader: ReturnType<typeof createInterface> | undefined;
   const cleanupErrors: unknown[] = [];
-  let stopping = false;
+  let session: 'running' | 'notified' = 'running';
   function notifyStop() {
-    if (signal.aborted) writer.stop();
-    if (stopping) return;
-    stopping = true;
+    // An interrupt can still stop the writer after a normal stop notifies Host.
+    if (signal.aborted) writer.abort();
+    if (session === 'notified') return;
+    session = 'notified';
     try { onStop?.(); } catch (error) { cleanupErrors.push(error); }
   }
   const writer = outputWriter(output, failOutput);
@@ -118,51 +122,54 @@ export async function runTerminal(application: Application, { input, output }: T
     (process.env.FORCE_COLOR !== undefined || (output.isTTY && process.env.TERM !== 'dumb'));
   const prefix = (name: string) => color ? `\x1b[36m${name}>\x1b[0m ` : `${name}> `;
   function newLine() {
-    if (lineOpen && !outputFailure) write('\n');
-    lineOpen = false;
-    label = undefined;
+    if (line.phase === 'open' && !outputFailure) write('\n');
+    line = { phase: 'closed' };
   }
   function print(name: string, text: string) {
     if (!text) return;
-    if (label !== name) { newLine(); write(prefix(name)); label = name; }
+    if (line.label !== name) {
+      newLine();
+      write(prefix(name));
+      line = { phase: 'prefixed', label: name };
+    }
     write(text);
-    lineOpen = !text.endsWith('\n');
-    if (!lineOpen) label = undefined;
+    line = text.endsWith('\n') ? { phase: 'closed' } : { phase: 'open', label: line.label };
   }
-  function segment(taskId: TaskId): Segment {
-    if (!segments.has(taskId)) segments.set(taskId, { thinking: '', text: '', tools: new Map() });
-    return segments.get(taskId)!;
+  function taskOffsets(taskId: TaskId): TaskOffsets {
+    if (!offsets.has(taskId)) offsets.set(taskId, { thinking: '', text: '', tools: new Map() });
+    return offsets.get(taskId)!;
   }
-  function replaceAware(state: Segment, name: string, key: 'thinking' | 'text', value: string) {
+  function replaceAware(state: TaskOffsets, name: string, key: 'thinking' | 'text', value: string) {
     const old = state[key];
     if (value === old) return;
-    if (!value.startsWith(old)) newLine();
-    print(name, value.startsWith(old) ? value.slice(old.length) : value);
+    const extendsOld = value.startsWith(old);
+    if (!extendsOld) newLine();
+    print(name, extendsOld ? value.slice(old.length) : value);
     state[key] = value;
   }
-  function prune() {
-    if (!ownWait) {
-      for (const task of segments.keys()) if (task !== currentTask) segments.delete(task);
+  function pruneOffsets() {
+    if (foreground !== 'answer') {
+      for (const task of offsets.keys()) if (task !== visibleTask) offsets.delete(task);
     }
   }
-  function final(answer: Answer | undefined, ownResult = false) {
-    if (!answer || (!ownResult && answer.entryId <= completedId)) return;
-    const state = segment(answer.taskId);
-    if (state.finalId === answer.entryId) return;
-    state.finalId = answer.entryId;
+  function printFinal(answer: Answer | undefined, from: 'view' | 'submit') {
+    if (!answer || (from === 'view' && answer.entryId <= completedThrough)) return;
+    const state = taskOffsets(answer.taskId);
+    if (state.finalEntry === answer.entryId) return;
+    state.finalEntry = answer.entryId;
     // A delayed A must use A's offsets even when B has identical text.
-    if (answer.taskId !== currentTask) newLine();
+    if (answer.taskId !== visibleTask) newLine();
     replaceAware(state, 'agent', 'text', answer.text);
-    completedId = Math.max(completedId, answer.entryId);
+    completedThrough = Math.max(completedThrough, answer.entryId);
     newLine();
-    prune();
+    pruneOffsets();
   }
   function render(view: View) {
-    if (view.response && currentTask !== view.response.taskId) newLine();
+    if (view.response && visibleTask !== view.response.taskId) newLine();
     if (view.response) {
-      currentTask = view.response.taskId;
+      visibleTask = view.response.taskId;
       const response = view.response;
-      const state = segment(response.taskId);
+      const state = taskOffsets(response.taskId);
       replaceAware(state, 'thinking', 'thinking', response.thinking);
       replaceAware(state, 'agent', 'text', response.text);
       for (const tool of response.tools) {
@@ -180,37 +187,41 @@ export async function runTerminal(application: Application, { input, output }: T
       const keys = new Set(response.tools.flatMap(tool => [tool.key, `output:${tool.key}`]));
       for (const key of state.tools.keys()) if (!keys.has(key)) state.tools.delete(key);
     }
-    final(view.completed);
-    currentTask = view.response?.taskId;
+    printFinal(view.completed, 'view');
+    visibleTask = view.response?.taskId;
+    observeReadiness(view);
+    pruneOffsets();
+  }
+  function newReadiness(): Readiness {
+    const latch = Promise.withResolvers<void>();
+    // A problem can arrive before the input loop starts waiting on this latch.
+    void latch.promise.catch(() => {});
+    return { phase: 'waiting', latch };
+  }
+  function observeReadiness(view: View) {
     if (view.problem) {
       newLine(); print('error', `${view.problem.code}: ${view.problem.message}`); newLine();
-      ready.reject(Object.assign(new Error(view.problem.message), { code: view.problem.code }));
+      readiness.latch.reject(Object.assign(new Error(view.problem.message), { code: view.problem.code }));
     } else if (!view.pending) {
-      readyResolved = true;
-      ready.resolve();
-    } else if (readyResolved) {
-      ready = Promise.withResolvers<void>();
-      readyResolved = false;
-      void ready.promise.catch(() => {});
+      readiness.phase = 'sawIdle';
+      readiness.latch.resolve();
+    } else if (readiness.phase === 'sawIdle') {
+      readiness = newReadiness();
     }
-    prune();
   }
   function observer(token: object) {
     let initial = true;
     return (view: View) => {
-      if (stopping || signal.aborted) return;
-      if (token !== activeToken) {
-        if (token !== pendingToken) return;
-        activeToken = token;
-        pendingToken = undefined;
+      if (session !== 'running' || signal.aborted) return;
+      if (token !== observations.active) {
+        if (observations.phase !== 'staging' || token !== observations.candidate) return;
+        // The first view takes over before the management call returns the replacement handle.
+        observations = { phase: 'active', active: token };
         newLine();
-        segments.clear();
-        completedId = 0;
-        currentTask = undefined;
-        ownWait = false;
-        ready = Promise.withResolvers<void>();
-        readyResolved = false;
-        void ready.promise.catch(() => {});
+        offsets.clear();
+        completedThrough = 0;
+        visibleTask = undefined;
+        readiness = newReadiness();
       }
       if (initial) {
         initial = false;
@@ -223,9 +234,9 @@ export async function runTerminal(application: Application, { input, output }: T
   }
   function watchEnd(client: Client, token: object) {
     void client.closed.then(end => {
-      if (token !== activeToken) return;
+      if (token !== observations.active) return;
       // The Host closes on normal stop too; that expected closure must not cancel output drain.
-      if (stopping && end.reason === 'host_closed') return;
+      if (session === 'notified' && end.reason === 'host_closed') return;
       if (end.reason === 'failed' || end.reason === 'observer_failed') clientFailure = end.error ?? new Error('The Client failed.');
       if (end.reason !== 'detached') local.cancel(end.error ?? new Error('The Application closed.'));
     });
@@ -238,16 +249,16 @@ export async function runTerminal(application: Application, { input, output }: T
   process.on('SIGTERM', stop);
   try {
     // Piped lines are buffered by Node while an answer runs, not dropped between prompts.
-    let inputClosed = false;
+    let pipe: 'open' | 'closed' = 'open';
     if (!input.isTTY) {
       reader = createInterface({ input, crlfDelay: Infinity, terminal: false });
-      reader.once('close', () => { inputClosed = true; });
+      reader.once('close', () => { pipe = 'closed'; });
     }
     const lines = reader?.[Symbol.asyncIterator]();
-    attachment = await application.attach(application.defaultConversationId, observer(activeToken), local.context);
-    watchEnd(attachment, activeToken);
-    let nextLine = lines?.next();
-    void nextLine?.catch(() => {});
+    attachment = await application.attach(application.defaultConversationId, observer(initialToken), local.context);
+    watchEnd(attachment, initialToken);
+    let lookahead = lines?.next();
+    void lookahead?.catch(() => {});
     async function readLine(name: string): Promise<string | undefined> {
       if (input.isTTY) {
         if (!input.readable) local.cancel();
@@ -258,18 +269,18 @@ export async function runTerminal(application: Application, { input, output }: T
         } finally { input.removeListener('end', stop); }
       }
       write(prefix(name));
-      const line = await awaitWithContext(nextLine!, local.context);
-      if (line.done) { write('\n'); return; }
-      const stopOnEOF = !inputClosed;
-      // A buffered next line is not EOF, even after the underlying stream closes.
-      nextLine = lines!.next();
-      void nextLine.then(next => {
-        if (next.done && stopOnEOF && (ownWait || commandWait)) local.cancel();
+      const read = await awaitWithContext(lookahead!, local.context);
+      if (read.done) { write('\n'); return; }
+      // Only EOF from a read armed while open interrupts work. Buffered lines still count after close.
+      const armedWhile = pipe;
+      lookahead = lines!.next();
+      void lookahead.then(next => {
+        if (next.done && armedWhile === 'open' && foreground !== 'idle') local.cancel();
       }, () => {});
-      return line.value;
+      return read.value;
     }
     while (!signal.aborted) {
-      await awaitWithContext(ready.promise, local.context);
+      await awaitWithContext(readiness.latch.promise, local.context);
       newLine();
       let text = await readLine('you');
       if (text === undefined) break;
@@ -303,8 +314,8 @@ export async function runTerminal(application: Application, { input, output }: T
           commandError(`Use ${name} with a positive decimal ID, without signs or leading zeros.`);
           continue;
         }
-        const sourceToken = activeToken;
-        commandWait = true;
+        const sourceToken: object = observations.active;
+        foreground = 'command';
         try {
           if (name === '/list') {
             for (const row of await source.list(local.context)) {
@@ -335,7 +346,7 @@ export async function runTerminal(application: Application, { input, output }: T
             newLine();
           } else {
             const token = {};
-            pendingToken = token;
+            observations = { phase: 'staging', active: sourceToken, candidate: token };
             const replacement: Client = name === '/new'
               ? await source.create(argument, observer(token), local.context)
               : await source.open(Number(argument), observer(token), local.context);
@@ -343,27 +354,24 @@ export async function runTerminal(application: Application, { input, output }: T
             watchEnd(replacement, token);
           }
         } catch (error) {
-          pendingToken = undefined;
+          if (observations.phase === 'staging') observations = { phase: 'active', active: observations.active };
           if (signal.aborted) throw error;
-          if (activeToken === sourceToken && isManagementFailure(error) &&
+          if (observations.active === sourceToken && isManagementFailure(error) &&
               (error.selection?.state === 'unchanged' || (!error.selection && error.mutation === 'none'))) {
             commandError(`${error.code}: ${error.message}`);
             if (error.code === 'TitleChanged') commandError('Run /delete again to review the current title and confirm.');
             if (error.createdId !== undefined) commandError(`Conversation ${error.createdId} was created but not opened.`);
           } else throw error;
-        } finally { commandWait = false; }
+        } finally { foreground = 'idle'; }
         continue;
       }
-      ready = Promise.withResolvers<void>();
-      readyResolved = false;
-      // Attach a handler immediately: a problem view can arrive before the foreground wait completes.
-      void ready.promise.catch(() => {});
-      ownWait = true;
+      readiness = newReadiness();
+      foreground = 'answer';
       try {
         const result = await source.submit({ text, requestId: randomUUID() }, local.context);
         if (result.receipt.status !== 'done' || !result.answer) throw new Error('The input ended without an answer.');
-        final(result.answer, true);
-      } finally { ownWait = false; prune(); }
+        printFinal(result.answer, 'submit');
+      } finally { foreground = 'idle'; pruneOffsets(); }
     }
   } catch (error) {
     primary = clientFailure ?? (signal.aborted ? undefined : error);
@@ -380,11 +388,11 @@ export async function runTerminal(application: Application, { input, output }: T
     local.cancel();
     try { reader?.close(); } catch (error) { cleanupErrors.push(error); }
     try { if (attachment) await attachment.detach(); } catch (error) { cleanupErrors.push(error); }
-    segments.clear();
+    offsets.clear();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
     signal.removeEventListener('abort', notifyStop);
-    await writer.finish();
+    await writer.release();
   }
   const errors = [primary === undefined ? clientFailure : primary, ...cleanupErrors, outputFailure]
     .filter((error, index, all) => error !== undefined && all.indexOf(error) === index);

@@ -1,13 +1,14 @@
 import { stat } from 'node:fs/promises';
 import { withCancel, withAbortSignal, withoutAbortSignal, awaitWithContext } from '@earendil-works/chord/context';
-import { Harness, AgentDoc, AssistantEntry, ConversationBusy, defineDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
+import { Harness, AgentDoc, AssistantEntry, ConversationBusy, defineDoc, ROOT_CONVERSATION_ID, ToolResultEntry } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 
 import type { Context } from '@earendil-works/chord';
-import type { AssistantMessage, Models } from '@earendil-works/pi-ai';
+import type { AssistantMessage, Models, ToolResultMessage } from '@earendil-works/pi-ai';
+import type { CodemodeNestedCall } from '@earendil-works/pi-durable/codemode';
 import type { AgentChange, Registry, Storage, InputSubmissionDraft, SettledSubmissionRecord,
-  ConversationId, EntryId, TaskId, SubmissionId, ToolSlot, ConversationView, ConversationWatch,
-  Conversation, ConversationRecord, LiveState, InboxState, EntryRecord, HarnessInspection, Cursor, Submission, SubmissionRecord,
+  ConversationId, EntryId, TaskId, SubmissionId, ToolSlot, NestedToolSlot, ConversationView, ConversationWatch,
+  Conversation, ConversationRecord, LiveState, InboxState, EntryRecord, HarnessInspection, Cursor, Submission, SubmissionRecord, Tx,
 } from '@earendil-works/pi-durable';
 
 export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange };
@@ -15,6 +16,9 @@ export type Input = { text: string; requestId: string } & Pick<InputSubmissionDr
 export type Answer = { entryId: EntryId; taskId: TaskId; text: string };
 export type Result = { receipt: SettledSubmissionRecord; answer?: Answer };
 export type ToolActivity = { key: string; name: string; state: ToolSlot['status']; output: string };
+type CodemodeStep = Omit<ToolActivity, 'state'> & { state: ToolSlot['status'] | CodemodeNestedCall['status'] };
+type CodemodeActivity = { key: string; code?: string; steps: CodemodeStep[];
+  result?: { entryId: EntryId; text: string; isError: boolean } };
 export type ConversationInfo = { id: ConversationId; title: string };
 export type ConversationProblem = { conversationId: ConversationId; code: string; message: string };
 export type DeleteRefusal = 'current' | 'startup_selected' | 'attached' | 'opening' | 'work_pending';
@@ -48,6 +52,7 @@ export type View = {
   conversation: ConversationInfo;
   initial: boolean; revision: number; pending: boolean;
   response?: { taskId: TaskId; thinking: string; text: string; tools: readonly ToolActivity[] };
+  codemode?: readonly CodemodeActivity[];
   completed?: Answer; problem?: { code: string; message: string };
 };
 export type ClientEnd = { reason: 'detached' | 'observer_failed' | 'host_closed' | 'failed'; error?: unknown };
@@ -172,6 +177,85 @@ function combined(errors: unknown[], message: string) {
 function textOf(message: Pick<AssistantMessage, 'content'> | undefined) {
   return (message?.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('');
 }
+function codemodeResult(entry: EntryRecord | undefined, parent: EntryRecord | undefined) {
+  if (!ToolResultEntry.is(entry)) return;
+  const message = entry.model?.[0];
+  if (message?.role !== 'toolResult' || message.toolName !== 'codemode') return;
+  // The generation writes rejections for unoffered calls. Tool tasks write their own failures.
+  if (AssistantEntry.is(parent) && parent.byTaskId !== undefined && entry.byTaskId === parent.byTaskId &&
+      entry.data.diagnostics.some(({ code }) => code === 'tool_unavailable')) return;
+  return message;
+}
+function setCodemodeResult(activity: CodemodeActivity, entryId: EntryId, result: ToolResultMessage) {
+  activity.result = { entryId, isError: result.isError, text: result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n') };
+  // Unlike live done slots, these rows already state an outcome. Their VM IDs match native nested call IDs.
+  if (!object(result.details) || !Array.isArray(result.details.calls)) return;
+  for (const row of result.details.calls as unknown[]) {
+    if (!object(row) || typeof row.id !== 'number' || !validId(row.id) || typeof row.name !== 'string' || !row.name ||
+        (row.status !== 'ok' && row.status !== 'error' && row.status !== 'cancelled')) continue;
+    activity.steps.push({ key: `${result.toolCallId}/c${row.id}`, name: row.name, state: row.status, output: '' });
+  }
+}
+async function scanCodemodeEntries(tx: Tx, id: ConversationId, minEntryId: EntryId, maxEntryId: EntryId) {
+  const entries: EntryRecord[] = [];
+  let cursor: Cursor | undefined;
+  do {
+    const page = await tx.scanEntries({ conversationId: id, minEntryId, maxEntryId, order: 'ascending' }, 256, cursor);
+    entries.push(...page.items); cursor = page.next;
+  } while (cursor);
+  return entries;
+}
+function codemodeOf(entries: readonly EntryRecord[], live: LiveState | undefined, assistant: EntryRecord | undefined, after: number, through: number) {
+  const scripts = new Map<string, CodemodeActivity>();
+  const parents = new Map<TaskId, CodemodeActivity>();
+  const categorized = new Set<ToolSlot | NestedToolSlot>();
+  const liveKeys = new Set<string>();
+  function script(entry: EntryRecord | undefined, callId: string) {
+    if (!entry) return;
+    const key = `${entry.id}:${callId}`;
+    const existing = scripts.get(key);
+    if (existing) return existing;
+    const message = entry.model?.find(message => message.role === 'assistant');
+    const call = message?.content.find(part => part.type === 'toolCall' && part.name === 'codemode' && part.id === callId);
+    if (call?.type !== 'toolCall') return;
+    const code: unknown = call.arguments?.code;
+    const activity: CodemodeActivity = { key, code: typeof code === 'string' ? code : undefined, steps: [] };
+    scripts.set(key, activity);
+    return activity;
+  }
+  if (through > after) {
+    // A coalesced frame can lose the live round. Pair its saved results in entry order.
+    for (const entry of entries) {
+      if (entry.id <= after || !ToolResultEntry.is(entry)) continue;
+      const parent = entries.findLast(candidate => candidate.id < entry.id && AssistantEntry.is(candidate));
+      const result = codemodeResult(entry, parent);
+      if (!result) continue;
+      const activity = script(parent, result.toolCallId);
+      if (activity) setCodemodeResult(activity, entry.id, result);
+    }
+  }
+  for (const slot of live?.tools ?? []) {
+    // Durable marks unoffered calls done without creating a tool task.
+    if (slot.name !== 'codemode' || (slot.status === 'done' && slot.taskId === undefined)) continue;
+    const activity = script(assistant, slot.callId);
+    if (!activity) continue;
+    categorized.add(slot);
+    liveKeys.add(activity.key);
+    if (slot.taskId !== undefined) parents.set(slot.taskId, activity);
+    if (slot.entry !== undefined && !activity.result) {
+      const result = codemodeResult(entries.find(entry => entry.id === slot.entry), assistant);
+      if (result?.toolCallId === slot.callId) setCodemodeResult(activity, slot.entry, result);
+    }
+  }
+  for (const slot of live?.nestedTools ?? []) {
+    const activity = parents.get(slot.parentTaskId);
+    if (!activity) continue;
+    categorized.add(slot);
+    activity.steps.push({ key: slot.callId, name: slot.name,
+      state: slot.summary ? (slot.summary.isError ? 'error' : 'ok') : slot.status, output: slot.output ?? '' });
+  }
+  return { scripts: [...scripts.values()], categorized, liveKeys };
+}
 function answerOf(entry: EntryRecord | undefined): Answer {
   const message = entry?.model?.find(message => message.role === 'assistant');
   if (!AssistantEntry.is(entry) || !entry.byTaskId || !message) {
@@ -238,6 +322,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
   const pins = new Map<ConversationId, number>();
   const problems = new Map<ConversationId, ConversationProblem>();
   const fatalNotification = Promise.withResolvers<ManagementFailure>();
+  const codemodeInstalled = () => registry.snapshot().tools().some(({ tool }) => tool.name === 'codemode');
   let admission: Promise<unknown> = Promise.resolve();
   let mutationInFlight: MutationState | undefined;
 
@@ -526,6 +611,11 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     let ending: Promise<void> | undefined;
     let revision = 0;
     let current: ConversationView | undefined;
+    let currentThrough = 0;
+    let codemodeFloor = 0;
+    let codemodeHead: EntryId | undefined;
+    let codemodeParent: EntryRecord | undefined;
+    const reconciledScripts = new Map<string, EntryId>();
     let completed: Answer | undefined;
     let startupFloor = 0;
     let problem: View['problem'] = problems.get(id);
@@ -556,6 +646,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         await Promise.allSettled([...work]);
         await lane;
         current = undefined;
+        codemodeParent = undefined;
+        reconciledScripts.clear();
         completed = undefined;
         watch = undefined;
         conversation = undefined;
@@ -581,7 +673,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       async activate() {
         await enqueue(() => {
           if (internal.phase !== 'staging' || sealed) throw new ManagedFailure('ClientClosed', 'The candidate Client is closed.');
-          visible = true; internal.phase = 'active'; deliver(true);
+          visible = true; internal.phase = 'active';
+          return deliver(true);
         });
         if (!active) throw new ManagedFailure('ClientClosed', 'The candidate Client ended before activation.');
         if (!started) { started = true; startProgress(); }
@@ -589,7 +682,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       seal() { active = false; visible = false; internal.phase = 'sealed'; },
       retitle(title) { titleForClient = title; },
       end, report(value) {
-        void enqueue(() => { problem = value; deliver(); }).catch(error => { void end('failed', error); });
+        void enqueue(() => { problem = value; return deliver(); }).catch(error => { void end('failed', error); });
       },
     };
     attachments.add(internal);
@@ -598,22 +691,49 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     function onStageAbort() { void end('detached'); }
     stage.context.abortSignal!.addEventListener('abort', onStageAbort, { once: true });
 
-    function deliver(initial = false) {
+    async function deliver(initial = false, savedScripts: readonly CodemodeActivity[] = []) {
       if (!active || !visible) return;
       // These built-in document kinds are validated and owned by the native Harness.
       const live = current?.docs['pi.live'] as LiveState | undefined;
       const taskId = live?.run?.taskId;
-      const message = live?.generation ? live.generation.message : live?.tools
-        ? current!.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId)
-          ?.model?.find(message => message.role === 'assistant')
-        : undefined;
+      const assistant = live?.tools ? current!.entries.findLast(entry => AssistantEntry.is(entry) && entry.byTaskId === taskId) : undefined;
+      const message = live?.generation ? live.generation.message : assistant?.model?.find(message => message.role === 'assistant');
+      let codemode: ReturnType<typeof codemodeOf> | undefined;
+      if (codemodeInstalled()) {
+        let entries = current?.entries ?? [];
+        const marker = entries[0];
+        if (marker?.head !== undefined) {
+          // Durable puts the new marker first, but its target, not its own ID, is the start of the retained suffix.
+          const cut = marker.head;
+          if (marker.id !== codemodeHead && cut > codemodeFloor + 1) {
+            const from = (codemodeFloor + 1) as EntryId, to = (cut - 1) as EntryId;
+            const missed = await harness.commit(tx => scanCodemodeEntries(tx, id, from, to), child.context);
+            if (!active || !visible) return;
+            entries = [...missed, ...entries];
+          }
+          // The last assistant can precede the floor while its result arrives after the cut.
+          if (codemodeParent && codemodeParent.id < cut) entries = [codemodeParent, ...entries];
+        }
+        codemodeHead = marker?.head === undefined ? undefined : marker.id;
+        codemodeParent = entries.findLast(AssistantEntry.is);
+        const parent = assistant ?? (live?.tools && codemodeParent?.byTaskId === taskId ? codemodeParent : undefined);
+        codemode = codemodeOf(entries, live, parent, codemodeFloor, currentThrough);
+      }
+      codemodeFloor = Math.max(codemodeFloor, currentThrough);
+      const scripts = savedScripts.filter(({ key }) => !reconciledScripts.has(key));
+      for (const { key, result } of scripts) if (result) reconciledScripts.set(key, result.entryId);
+      for (const script of codemode?.scripts ?? []) if (!reconciledScripts.has(script.key)) scripts.push(script);
+      // Once the ordered watch reaches a result and leaves its live round, that identity cannot recur.
+      for (const [key, entryId] of reconciledScripts) {
+        if (entryId <= codemodeFloor && !codemode?.liveKeys.has(key)) reconciledScripts.delete(key);
+      }
       const response = taskId && (!completed || taskId > completed.taskId) ? {
         taskId,
         thinking: (message?.content ?? [])
           .filter((part): part is Extract<typeof part, {type: 'thinking'}> => part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string')
           .map(part => part.thinking).join(''),
         text: textOf(message),
-        tools: [...(live?.tools ?? []), ...(live?.nestedTools ?? [])].map(slot => ({
+        tools: [...(live?.tools ?? []), ...(live?.nestedTools ?? [])].filter(slot => !codemode?.categorized.has(slot)).map(slot => ({
           key: `${slot.taskId ?? taskId}:${slot.callId}`, name: slot.name,
           state: slot.status, output: slot.output ?? '',
         })),
@@ -623,6 +743,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         initial, revision: ++revision,
         pending: !!live?.run || !!(current?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
         ...(response ? { response } : {}), ...(completed ? { completed } : {}),
+        ...(scripts.length ? { codemode: scripts } : {}),
         ...(problem ? { problem } : {}),
       };
       try {
@@ -641,7 +762,11 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       current = frame;
       const pending = !!(frame.docs['pi.live'] as LiveState | undefined)?.run || !!(frame.docs['pi.inbox'] as InboxState | undefined)?.items?.length;
       // A handoff can remove the answer from active context. The frame's history cutoff still excludes future answers.
-      const through = frame.entries.reduce((last, entry) => Math.max(last, entry.id), 0);
+      const through = currentThrough = frame.entries.reduce((last, entry) => Math.max(last, entry.id), 0);
+      if (initial) {
+        codemodeFloor = through; // Old results stay hidden unless their round is still live.
+        if (codemodeInstalled()) codemodeParent = frame.entries.findLast(AssistantEntry.is);
+      }
       let cursor: Cursor | undefined;
       let candidate: Extract<SubmissionRecord, {type: 'input'; status: 'done'}> | undefined;
       let latestInput: Extract<SubmissionRecord, {type: 'input'}> | undefined;
@@ -669,7 +794,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           problem = { code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.' };
         }
       }
-      deliver(initial);
+      await deliver(initial);
     }
 
     async function submit(input: Input, waitContext: Context): Promise<Result> {
@@ -708,11 +833,16 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         try {
           const settled = receipt = await submission.wait(wait.context);
           const result = await enqueue(async () => {
-            const answer = settled.status === 'done'
-              ? answerOf(await harness.commit(tx => tx.entry(settled.answer!), wait.context)) : undefined;
+            const { answer, scripts } = settled.status === 'done' ? await harness.commit(async tx => {
+              const answer = answerOf(await tx.entry(settled.answer!));
+              const after = Math.max(settled.entry, codemodeFloor);
+              if (settled.type !== 'input' || after >= answer.entryId || !codemodeInstalled()) return { answer };
+              const entries = await scanCodemodeEntries(tx, id, settled.entry, answer.entryId);
+              return { answer, scripts: codemodeOf(entries, undefined, undefined, after, answer.entryId).scripts };
+            }, wait.context) : {};
             if (answer && (!completed || answer.entryId > completed.entryId)) completed = answer;
             if (!answer) problem = { code: 'Unanswered', message: `Input ${settled.id} ended without an answer (${'reason' in settled ? settled.reason : undefined}).` };
-            deliver();
+            await deliver(false, scripts);
             return { receipt: settled, ...(answer ? { answer } : {}) };
           });
           if (!result) throw failure('SubmissionWaitFailed', 'The admitted input wait ended after detach.', undefined,

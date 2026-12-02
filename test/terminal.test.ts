@@ -7,13 +7,15 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { BACKGROUND_CONTEXT as ctx, createContextKey, withContextValue, awaitWithContext, withCancel } from '@earendil-works/chord/context';
-import { MemoryStorage, Harness, defineTool, defineExtension, hook, GenerationTask } from '@earendil-works/pi-durable';
+import { MemoryStorage, Harness, defineTool, defineExtension, hook, GenerationTask, AssistantEntry, ToolResultEntry } from '@earendil-works/pi-durable';
 import { Type } from '@earendil-works/pi-ai';
+import { CodemodeSandbox } from '@earendil-works/pi-codemode';
+import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
 import { fixture, until, assertTerminalStreaming, type FixtureOptions } from './fixtures/provider.ts';
 import { openApplication, type ClientEnd, type View } from '../src/application.ts';
 import { runTerminal } from '../src/terminal.ts';
 import type { Context } from '@earendil-works/chord';
-import type { Conversation } from '@earendil-works/pi-durable';
+import type { Conversation, LiveState } from '@earendil-works/pi-durable';
 import { ROOT_CONVERSATION_ID as rootId } from '@earendil-works/pi-durable';
 
 async function terminal(t: TestContext, reply: FixtureOptions['reply'], lines: string) {
@@ -40,6 +42,331 @@ test('terminal streams readable thinking and answer without duplicate final; pip
   const noThinking = await terminal(t, () => [{ opaque: true, text: 'no' }, { redacted: true, thinking: 'secret', text: 'no reasoning' }], 'answer\n');
   assert.doesNotMatch(noThinking.text, /thinking>|secret|opaque-not-displayable/);
   assert.equal(noThinking.text.match(/no reasoning/g)!.length, 1);
+});
+
+test('terminal-codemode: shows the committed program, live increments, and result before the reply', { timeout: 10000 }, async t => {
+  const next = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
+  const handoff = Promise.withResolvers<void>();
+  const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+  const controls = '\x1b\x07\x9b\u202e\r';
+  const escaped = '\\u001b\\u0007\\u009b\\u202e\\u000d';
+  const code = `// gated program ${controls}\nawait tools.fixture_gated({ token: ["RAW", "ARGS"].join("_") });\n` +
+    `try { await tools.fixture_fast({}); } catch {}\nreturn "SCRIPT_TEXT" + String.fromCharCode(27, 7, 155, 8238, 13) + "\\nRESULT_LINE\\n" + "r".repeat(5000) + "RESULT_" + "TAIL";\n` +
+    `// ${'p'.repeat(5000)}SOURCE_TAIL`;
+  let entered = false, childFinished = false, fastRan = false;
+  const gated = defineTool({ name: 'fixture_gated', description: 'Controlled progress fixture', parameters: Type.Object({ token: Type.String() }),
+    execute: async ({ token }, api, context) => {
+      assert.equal(token, 'RAW_ARGS');
+      entered = true;
+      api.output(`FIRST_INCREMENT\t${controls}\n`);
+      await api.details({ internal: 'HIDDEN_DETAILS' }, context);
+      await awaitWithContext(next.promise, context);
+      api.output(`SECOND_INCREMENT\n${'x'.repeat(20000)}PROGRESS_TAIL\n`);
+      await api.details({ internal: 'HIDDEN_DETAILS_AGAIN' }, context);
+      await awaitWithContext(finish.promise, context);
+      childFinished = true;
+      return { output: [] };
+    } });
+  const fast = defineTool({ name: 'fixture_fast', description: 'Fast failing child', parameters: Type.Object({}),
+    execute: async () => { fastRan = true; return { isError: true, output: [{ type: 'text', text: 'Fast fixture failed' }] }; } });
+  const native = fixture({ extensions: [defineExtension({ name: 'progress-fixture', tools: [gated, fast] }),
+    createCodemodeExtension({ sandbox, models: false })], reply: (_request, n) => n === 1
+      ? [{ calls: [{ id: 'script-call', name: 'codemode', arguments: { code } }] }]
+      : [{ text: 'MODEL_ANSWER', gate: answer.promise }],
+  });
+  const open = Harness.open;
+  t.mock.method(Harness, 'open', async (...args: Parameters<typeof open>) => {
+    const harness = await open(...args), get = harness.conversation.bind(harness);
+    harness.conversation = async (...args: Parameters<typeof get>) => {
+      const conversation = await get(...args);
+      if (!conversation) return;
+      const watch = conversation.watch.bind(conversation);
+      conversation.watch = async context => {
+        const handle = await watch(context), start = handle.start.bind(handle);
+        handle.start = listener => start(async (...update) => {
+          const live = update[0].docs['pi.live'] as LiveState | undefined;
+          // Model a coalesced watch across the fast call and parent settlement; keep the handoff frame.
+          if (childFinished && live?.tools?.some(slot => slot.name === 'codemode')) return;
+          await listener(...update);
+          await listener(...update);
+          if (childFinished && live?.run && !live.tools) handoff.resolve();
+        });
+        return handle;
+      };
+      return conversation;
+    };
+    return harness;
+  });
+  const app = await openApplication({ ...native, storage: new MemoryStorage() }, ctx);
+  const caller = withCancel(ctx), input = new PassThrough();
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  const running = runTerminal(app, { input, output }, caller.context);
+  void running.catch(() => {});
+  t.after(async () => {
+    next.resolve(); finish.resolve(); answer.resolve(); caller.cancel(); input.end();
+    try { await running; } finally { try { await app.close(ctx); } finally { await sandbox.close(); } }
+  });
+  input.write('run a program\n');
+  await until(() => text.includes('FIRST_INCREMENT'));
+  assert.equal(entered, true);
+  assert.equal(childFinished, false);
+  const first = text;
+  next.resolve();
+  await until(() => text.includes('SECOND_INCREMENT'));
+  assert.equal(childFinished, false);
+  const second = text;
+  finish.resolve();
+  await until(() => native.requests.length === 2);
+  assert.ok(childFinished && fastRan, 'real Codemode ran both native children');
+  assert.equal(native.requests[1].ended, false, 'the model reply is still held');
+  const result = native.requests[1].context.messages.findLast(message => message.role === 'toolResult');
+  assert.ok(result?.role === 'toolResult' && !result.isError);
+  assert.ok(result.content.some(part => part.type === 'text' && part.text.includes(`SCRIPT_TEXT${controls}\nRESULT_LINE`)));
+  await handoff.promise;
+  const whileReplyHeld = text;
+  assert.doesNotMatch(whileReplyHeld, /agent> MODEL_ANSWER/);
+  answer.resolve();
+  await until(() => text.includes('MODEL_ANSWER'));
+  input.write(`/open ${rootId}\n/quit\n`);
+  await running;
+
+  assert.deepEqual({ sourceWhileHeld: first.includes('codemode> program\n  // gated program'),
+    resultBeforeReply: whileReplyHeld.includes(`  SCRIPT_TEXT${escaped}\n  RESULT_LINE\n`) &&
+      /codemode> result \(ok\)\n[\s\S]*SCRIPT_TEXT[\s\S]*\nagent> MODEL_ANSWER/.test(text) },
+    { sourceWhileHeld: true, resultBeforeReply: true }, 'missing terminal source/result despite real child progress and native result');
+  assert.ok(first.includes(`  // gated program ${escaped}\n  await tools.fixture_gated`), first);
+  assert.ok(first.includes(`  tool> fixture_gated running\n    FIRST_INCREMENT\\u0009\\u009b\\u202e\n`), first);
+  assert.ok(second.includes('    SECOND_INCREMENT\n'), second);
+  assert.doesNotMatch(second, /PROGRESS_TAIL|SCRIPT_TEXT\\u|MODEL_ANSWER/);
+  assert.ok(text.includes(`  SCRIPT_TEXT${escaped}\n  RESULT_LINE\n`), text);
+  for (const marker of ['// gated program', 'FIRST_INCREMENT', 'SECOND_INCREMENT', 'Script completed',
+    'fixture_gated running', 'fixture_gated ok', 'fixture_fast error', 'codemode> result (ok)']) {
+    assert.equal(text.split(marker).length - 1, 1, marker);
+  }
+  assert.doesNotMatch(text, /^(tool> (codemode|fixture_)| {2}tool> codemode)|fixture_fast (pending|running|ok)|RAW_ARGS|HIDDEN_DETAILS|SOURCE_TAIL|PROGRESS_TAIL|RESULT_TAIL|[\x07\x0d\x9b\u202e]/m);
+  assert.ok(!text.replace(/\x1b\[[0-9;]*m/g, '').includes('\x1b'));
+  assert.ok(text.length < 15000, 'new terminal output is bounded');
+  assert.equal(text.split('MODEL_ANSWER').length - 1, 2, 'idle reopen replays the answer, not the program');
+});
+
+for (const releaseLate of [false, true]) test(`terminal-codemode: ${releaseLate
+  ? 'late watch frames do not replay either saved script or regress its status'
+  : 'buffered quit preserves the saved program and result with the watch held'}`, { timeout: 10000 }, async t => {
+  const release = Promise.withResolvers<void>(), caughtUp = Promise.withResolvers<void>();
+  let held = false, delivered = false, staleRunning = false;
+  const open = Harness.open;
+  t.mock.method(Harness, 'open', async (...args: Parameters<typeof open>) => {
+    const harness = await open(...args), get = harness.conversation.bind(harness);
+    harness.conversation = async (...args: Parameters<typeof get>) => {
+      const conversation = await get(...args);
+      if (!conversation) return;
+      const watch = conversation.watch.bind(conversation);
+      conversation.watch = async context => {
+        const handle = await watch(context), start = handle.start.bind(handle);
+        handle.start = listener => start(async (...update) => {
+          held = true;
+          await release.promise;
+          delivered = true;
+          const [frame] = update;
+          const live = frame.docs['pi.live'] as LiveState | undefined;
+          if (live?.nestedTools?.some(slot => slot.name === 'fixture_value' && slot.status === 'running')) staleRunning = true;
+          await listener(...update);
+          if (!live?.run && frame.entries.at(-1)?.model?.some(message => message.role === 'assistant' &&
+              message.content.some(part => part.type === 'text' && part.text === 'FOREGROUND_REPLY_B'))) caughtUp.resolve();
+        });
+        return handle;
+      };
+      return conversation;
+    };
+    return harness;
+  });
+  const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+  const value = defineTool({ name: 'fixture_value', description: 'Result fixture', parameters: Type.Object({ label: Type.String() }),
+    execute: async ({ label }) => ({ output: [{ type: 'text', text: `SAVED_SCRIPT_${label}` }] }) });
+  const native = fixture({ extensions: [defineExtension({ name: 'value', tools: [value] }),
+    createCodemodeExtension({ sandbox, models: false })], reply: (_request, n) => {
+      const label = n <= 2 ? 'A' : 'B';
+      const code = `// foreground program ${label}\nreturn await tools.fixture_value({ label: '${label}' });`;
+      return n % 2 ? [{ calls: [{ id: 'foreground-call', name: 'codemode', arguments: { code } }] }]
+        : [{ text: `FOREGROUND_REPLY_${label}` }];
+    },
+  });
+  const storage = new MemoryStorage();
+  const app = await openApplication({ ...native, storage }, ctx);
+  const caller = withCancel(ctx), input = new PassThrough();
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  const running = runTerminal(app, { input, output }, caller.context);
+  void running.catch(() => {});
+  t.after(async () => {
+    caller.cancel(); release.resolve(); input.end();
+    try { await running; } finally { try { await app.close(ctx); } finally { await sandbox.close(); } }
+  });
+  input.write(releaseLate ? 'run foreground A\nrun foreground B\n' : 'run foreground A\n/quit\n');
+  if (releaseLate) {
+    await until(() => text.includes('FOREGROUND_REPLY_B'));
+    assert.ok(held && !delivered, 'the watch did not deliver the reply');
+    release.resolve();
+    await caughtUp.promise;
+    assert.ok(staleRunning, 'the watch delivered a stale running frame');
+    input.write('/quit\n');
+  }
+  await running;
+  if (!releaseLate) assert.ok(held && !delivered, 'Terminal returned before the native watch called Genu');
+  assert.equal(input.writableEnded, false, 'stdin stayed open');
+  assert.match(text, new RegExp(`agent> FOREGROUND_REPLY_${releaseLate ? 'B' : 'A'}\n[\\s\\S]*\\/quit\n$`));
+  const labels = releaseLate ? ['A', 'B'] : ['A'];
+  if (releaseLate) assert.ok(text.indexOf('agent> FOREGROUND_REPLY_A') < text.indexOf('// foreground program B'), text);
+  const { items: receipts } = await storage.scanSubmissions({ conversationId: rootId }, 16, undefined, ctx);
+  assert.equal(receipts.length, labels.length);
+  for (const [index, label] of labels.entries()) {
+    const receipt = receipts[index];
+    assert.ok(receipt?.type === 'input' && receipt.status === 'done');
+    const { items: entries } = await storage.scanEntries({ conversationId: rootId, minEntryId: receipt.entry, maxEntryId: receipt.answer }, 16, undefined, ctx);
+    assert.ok(entries.some(entry => entry.model?.some(message => message.role === 'toolResult' && message.toolName === 'codemode' &&
+      !message.isError && message.content.some(part => part.type === 'text' && part.text.includes(`SAVED_SCRIPT_${label}`)))), 'real saved Codemode result');
+    const ordered = [`// foreground program ${label}`, `SAVED_SCRIPT_${label}`, `agent> FOREGROUND_REPLY_${label}`];
+    for (const marker of ordered) assert.equal(text.split(marker).length - 1, 1, `${marker}:\n${text}`);
+    assert.ok(ordered.every((marker, position) => !position || text.indexOf(marker) > text.indexOf(ordered[position - 1])), text);
+  }
+  for (const marker of ['codemode> program', 'codemode> result (ok)', 'fixture_value ok']) {
+    assert.equal(text.split(marker).length - 1, labels.length, `${marker}:\n${text}`);
+  }
+  assert.doesNotMatch(text, /fixture_value (pending|running|done)/);
+});
+
+test('terminal-codemode: a compacted watch frame recovers the cut script before the reply', { timeout: 10000 }, async t => {
+  const postCut = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+  const open = Harness.open;
+  t.mock.method(Harness, 'open', async (...[storage, options, context]: Parameters<typeof open>) => {
+    const harness = await open(storage, { ...options,
+      settings: { compaction: { reserveTokens: 15360, keepRecentTokens: 512, backgroundTokens: 0 } },
+    }, context);
+    const get = harness.conversation.bind(harness);
+    harness.conversation = async (...args: Parameters<typeof get>) => {
+      const conversation = await get(...args);
+      if (!conversation) return;
+      const watch = conversation.watch.bind(conversation);
+      conversation.watch = async context => {
+        const handle = await watch(context), start = handle.start.bind(handle);
+        handle.start = listener => start(async (...update) => {
+          const [frame] = update;
+          // Drop the pre-cut frames as an overloaded watch can. Keep the actual native compacted frame.
+          const head = frame.entries[0];
+          if (head?.head === undefined) return;
+          assert.equal(head.kind, 'pi.compaction');
+          assert.equal(frame.entries[1]?.id, head.head);
+          await listener(...update);
+          postCut.resolve();
+        });
+        return handle;
+      };
+      return conversation;
+    };
+    return harness;
+  });
+  const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+  const native = fixture({ extensions: [createCodemodeExtension({ sandbox, models: false })], reply: (_request, n) => {
+    if (n === 3) return [{ text: 'Compact fixture summary' }];
+    if (n === 4) return [{ text: 'CUT_REPLY', gate: reply.promise }];
+    const label = n === 1 ? 'A' : 'B';
+    const code = `// cut program ${label}\nreturn "CUT_RESULT_" + "${label}"${n === 2 ? ' + "x".repeat(6000)' : ''};`;
+    return [{ calls: [{ id: `cut-${label}`, name: 'codemode', arguments: { code } }] }];
+  } });
+  const storage = new MemoryStorage();
+  const app = await openApplication({ ...native, storage }, ctx);
+  const caller = withCancel(ctx), input = new PassThrough();
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  const running = runTerminal(app, { input, output }, caller.context);
+  void running.catch(() => {});
+  t.after(async () => {
+    reply.resolve(); caller.cancel(); input.end();
+    try { await running; } finally { try { await app.close(ctx); } finally { await sandbox.close(); } }
+  });
+  input.write('run until compaction\n');
+  await postCut.promise;
+  await until(() => native.requests.length === 4);
+  const { items: entries } = await storage.scanEntries({ conversationId: rootId }, 32, undefined, ctx);
+  const head = entries.find(entry => entry.kind === 'pi.compaction');
+  const result = (callId: string) => entries.find(entry => entry.model?.some(message =>
+    message.role === 'toolResult' && message.toolCallId === callId && message.toolName === 'codemode' && !message.isError));
+  const a = result('cut-A'), b = result('cut-B');
+  assert.ok(head?.head && a && b && a.id < head.head && head.head < b.id && b.id < head.id,
+    'the native cut hides A and retains B; the marker was appended after both results');
+  const beforeReply = text;
+  assert.doesNotMatch(beforeReply, /agent> CUT_REPLY/);
+  reply.resolve();
+  await until(() => text.includes('agent> CUT_REPLY'));
+  input.write('/quit\n');
+  await running;
+  assert.equal(native.requests.length, 4);
+  const scripts = ['// cut program A', 'CUT_RESULT_A', '// cut program B', 'CUT_RESULT_B'];
+  for (const marker of [...scripts, 'agent> CUT_REPLY']) assert.equal(text.split(marker).length - 1, 1, marker);
+  const offsets = scripts.map(marker => beforeReply.indexOf(marker));
+  assert.ok(offsets.every((offset, index) => offset >= 0 && (!index || offset > offsets[index - 1])),
+    'both programs and results appear in saved order while the reply is held');
+});
+
+test('terminal-codemode: an unsupported call stays on the generic tool path when off', { timeout: 10000 }, async t => {
+  const { text } = await terminal(t, (_request, n) => n === 1
+    ? [{ calls: [{ id: 'unsupported', name: 'codemode', arguments: { code: '// unsupported program' } }] }]
+    : [{ text: 'UNSUPPORTED_REPLY' }], 'unsupported call\n/quit\n');
+  assert.match(text, /tool> codemode done\n[\s\S]*agent> UNSUPPORTED_REPLY/);
+  assert.doesNotMatch(text, /codemode>|unsupported program/);
+});
+
+test('terminal-codemode: an installed tool not offered to the saved agent stays generic', { timeout: 10000 }, async t => {
+  const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+  t.after(() => sandbox.close());
+  const native = fixture({ extensions: [createCodemodeExtension({ sandbox, models: false })], reply: (_request, n) => n === 1
+    ? [{ calls: [{ id: 'unoffered', name: 'codemode', arguments: { code: '// unoffered program' } }] }]
+    : [{ text: 'UNOFFERED_REPLY' }] });
+  const app = await openApplication({ ...native, storage: new MemoryStorage(), agent: { ...native.agent, modelTools: [] } }, ctx);
+  t.after(() => app.close(ctx));
+  const input = new PassThrough();
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  const running = runTerminal(app, { input, output }, ctx);
+  input.end('unoffered call\n/quit\n');
+  await running;
+  assert.doesNotMatch(text, /codemode>|unoffered program|Tool codemode is not available/);
+  assert.match(text, /tool> codemode done\n[\s\S]*agent> UNOFFERED_REPLY/);
+});
+
+test('terminal-codemode: an offered tool that fails to resolve keeps its program and error', { timeout: 10000 }, async t => {
+  const open = Harness.open;
+  let harness: Harness;
+  t.mock.method(Harness, 'open', async (...args: Parameters<typeof open>) => harness = await open(...args));
+  const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+  t.after(() => sandbox.close());
+  const native = fixture({ extensions: [createCodemodeExtension({ sandbox, models: false })], reply: async (_request, n) => {
+    if (n !== 1) return [{ text: 'UNRESOLVED_REPLY' }];
+    const conversation = await harness.conversation(rootId, ctx);
+    assert.ok(conversation);
+    // The request already offered Codemode. The tool task resolves the new selection.
+    await conversation.configure({ modelTools: [] }, ctx);
+    return [{ calls: [{ id: 'unresolved', name: 'codemode', arguments: { code: '// unresolved program' } }] }];
+  } });
+  const storage = new MemoryStorage();
+  const app = await openApplication({ ...native, storage }, ctx);
+  t.after(() => app.close(ctx));
+  const input = new PassThrough();
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  const running = runTerminal(app, { input, output }, ctx);
+  input.end('unresolved call\n/quit\n');
+  await running;
+
+  const { items } = await storage.scanEntries({ conversationId: rootId, order: 'ascending' }, 16, undefined, ctx);
+  const parent = items.find(AssistantEntry.is);
+  const result = items.find(ToolResultEntry.is);
+  assert.ok(parent?.byTaskId !== undefined && result?.byTaskId !== undefined);
+  assert.notEqual(result.byTaskId, parent.byTaskId, 'the native tool task wrote the result, not the generation');
+  assert.ok(result.data.diagnostics.some(({ code }) => code === 'tool_unavailable'));
+  assert.match(text, /codemode> program\n  \/\/ unresolved program\n[\s\S]*codemode> result \(error\)\n[\s\S]*Tool codemode is not available[\s\S]*agent> UNRESOLVED_REPLY/);
+  assert.doesNotMatch(text, /^tool> codemode/m);
 });
 
 test('S2 output-drain: slow successful output preserves the final answer before normal return', { timeout: 10000 }, async t => {

@@ -13,6 +13,15 @@ export type TerminalStreams = {
   output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
 };
 type Segment = { thinking: string; text: string; tools: Map<string, string>; finalId?: Answer['entryId'] };
+type Script = { sourceShown?: boolean; resultId?: Answer['entryId']; steps: Map<string, { status: string; output: string }> };
+
+function bounded(text: string) {
+  return text.length <= 4096 ? text : `${text.slice(0, 4096)}\n[truncated]\n`;
+}
+function escapeControls(text: string) {
+  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\p{Bidi_Control}]/gu,
+    character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
 
 // Pending I/O keeps only this guard after Terminal releases its application/display state.
 function outputWriter(output: TerminalStreams['output'], notify: ((error: unknown) => void) | undefined) {
@@ -79,6 +88,7 @@ export async function runTerminal(application: Application, { input, output }: T
   const local = withCancel(context);
   const signal = local.context.abortSignal!;
   const segments = new Map<TaskId, Segment>();
+  const scripts = new Map<string, Script>();
   let completedId = 0;
   let currentTask: TaskId | undefined;
   let ownWait = false;
@@ -157,7 +167,43 @@ export async function runTerminal(application: Application, { input, output }: T
     newLine();
     prune();
   }
+  function scriptLine(label: string, text: string) {
+    newLine(); print(label, text); newLine();
+  }
+  function scriptBlock(text: string, indent: string) {
+    if (!text) return;
+    write(indent + escapeControls(text).replace(/\n(?!$)/g, `\n${indent}`) + (text.endsWith('\n') ? '' : '\n'));
+  }
+  function renderScripts(activities: View['codemode'] = []) {
+    for (const key of scripts.keys()) if (!activities.some(activity => activity.key === key)) scripts.delete(key);
+    for (const activity of activities) {
+      let state = scripts.get(activity.key);
+      if (!state) { state = { steps: new Map() }; scripts.set(activity.key, state); }
+      if (!state.sourceShown && activity.code !== undefined) {
+        scriptLine('codemode', 'program');
+        scriptBlock(bounded(activity.code), '  ');
+        state.sourceShown = true;
+      }
+      for (const step of activity.steps) {
+        const name = escapeControls(step.name.slice(0, 256)).replaceAll('\n', '\\u000a');
+        const status = `${name} ${step.state}`;
+        const previous = state.steps.get(step.key);
+        if (previous?.status !== status) scriptLine('  tool', status);
+        const output = bounded(step.output);
+        if (output && output !== previous?.output) {
+          scriptBlock(previous && output.startsWith(previous.output) ? output.slice(previous.output.length) : output, '    ');
+        }
+        state.steps.set(step.key, { status, output });
+      }
+      if (activity.result && activity.result.entryId !== state.resultId) {
+        scriptLine('codemode', `result (${activity.result.isError ? 'error' : 'ok'})`);
+        scriptBlock(bounded(activity.result.text), '  ');
+        state.resultId = activity.result.entryId;
+      }
+    }
+  }
   function render(view: View) {
+    renderScripts(view.codemode);
     if (view.response && currentTask !== view.response.taskId) newLine();
     if (view.response) {
       currentTask = view.response.taskId;
@@ -205,6 +251,7 @@ export async function runTerminal(application: Application, { input, output }: T
         pendingToken = undefined;
         newLine();
         segments.clear();
+        scripts.clear();
         completedId = 0;
         currentTask = undefined;
         ownWait = false;
@@ -381,6 +428,7 @@ export async function runTerminal(application: Application, { input, output }: T
     try { reader?.close(); } catch (error) { cleanupErrors.push(error); }
     try { if (attachment) await attachment.detach(); } catch (error) { cleanupErrors.push(error); }
     segments.clear();
+    scripts.clear();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
     signal.removeEventListener('abort', notifyStop);

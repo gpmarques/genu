@@ -540,6 +540,165 @@ test('host-catalog: native Completions and SQLite preserve history across defaul
   }
 });
 
+for (const [mode, description] of [
+  ['off', 'reads directly by default'], ['on', 'reads through a script when enabled'], ['cancel', 'exits on SIGINT during a synchronous built-in'],
+] as const) {
+  test(`host-codemode: CLI ${description}`, { timeout: 15000 }, async () => {
+    const workspace = await mkdtemp(join(tmpdir(), `genu-codemode-${mode}-`));
+    const state = join(workspace, 'state');
+    const marker = `sample-marker-${mode}-4917`;
+    const tool = mode === 'off' ? 'read' : 'codemode';
+    const callId = `call_${tool}`;
+    const args = mode === 'off' ? { path: 'sample.txt' } : { code: mode === 'cancel' ? `
+      const haystack = "a".repeat(4_000_000);
+      const needle = "a".repeat(8_000) + "b";
+      return haystack.indexOf({ toString() {
+        void tools.read({ path: "sample.txt" });
+        return needle;
+      } });` : `
+      if (typeof models !== "undefined") throw new Error("models must be absent");
+      return "nested read: " + await tools.read({ path: "sample.txt" });` };
+    let requests = 0;
+    let modelFailure: unknown;
+    const server = createServer(async (request, response) => {
+      let finish = 'stop';
+      let delta: object;
+      try {
+        assert.equal(request.method, 'POST');
+        assert.equal(request.url, '/v1/chat/completions');
+        assert.equal(request.headers.authorization, 'Bearer genu-local-no-auth');
+        let text = '';
+        for await (const chunk of request) text += chunk;
+        const body = JSON.parse(text) as {
+          model: string;
+          tools: { type: string; function: { name: string; parameters: { properties?: { code?: { type: string } } } } }[];
+          messages: { role: string; content?: unknown; tool_call_id?: string;
+            tool_calls?: { id: string; function: { name: string } }[] }[];
+        };
+        assert.equal(body.model, 'model-a');
+        const declarations = body.tools.map(call => {
+          assert.equal(call.type, 'function');
+          return call.function.name;
+        }).sort();
+        ++requests;
+        assert.deepEqual(declarations, mode === 'off' ? ['bash', 'edit', 'read', 'write'] : ['bash', 'codemode', 'edit', 'read', 'write'],
+          `Codemode ${mode}: unexpected model tool declarations`);
+        if (mode !== 'off') {
+          const script = body.tools.find(call => call.function.name === 'codemode');
+          assert.equal(script?.function.parameters.properties?.code?.type, 'string');
+        }
+        const results = body.messages.filter(message => message.role === 'tool');
+        const calls = body.messages.flatMap(message => message.tool_calls ?? []);
+        if (requests === 1) {
+          assert.equal(text.includes(marker), false);
+          assert.deepEqual(results, []);
+          assert.deepEqual(calls, []);
+          const chunk = { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function',
+            function: { name: tool, arguments: JSON.stringify(args) } }] };
+          assert.equal(JSON.stringify(chunk).includes(marker), false);
+          delta = chunk;
+          finish = 'tool_calls';
+        } else {
+          assert.notEqual(mode, 'cancel', 'Unexpected provider request after the script dispatch.');
+          assert.equal(requests, 2);
+          assert.deepEqual(calls.map(call => [call.function.name, call.id]), [[tool, callId]]);
+          assert.deepEqual(results.map(result => result.tool_call_id), [callId]);
+          assert.equal(JSON.stringify(body.messages.filter(message => message.role !== 'tool')).includes(marker), false);
+          const content = results[0].content;
+          assert.equal(typeof content, 'string');
+          const read = (content as string).match(mode === 'on'
+            ? /^Script completed\n[\s\S]*?\nnested read: (\S+)\s*$/
+            : /^(\S+)\s*$/);
+          assert.equal(read?.[1], marker, `${tool} result: ${content}`);
+          delta = { role: 'assistant', content: `File says ${read![1]}` };
+        }
+      } catch (error) {
+        modelFailure ??= error;
+        // Finish the turn so a declaration assertion fails without a provider error or timeout.
+        delta = { role: 'assistant', content: 'Scripted adapter assertion failed.' };
+      }
+      const event = (delta: object, finish_reason: string | null) => `data: ${JSON.stringify({ id: 'test-owned',
+        object: 'chat.completion.chunk', created: 0, model: 'model-a', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      response.end(event(delta, null) + event({}, finish) + 'data: [DONE]\n\n');
+    });
+
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address === 'object');
+      await writeFile(join(workspace, 'models.json'), JSON.stringify(hostCatalog(`http://127.0.0.1:${address.port}/v1`)));
+      await writeFile(join(workspace, 'sample.txt'), `${marker}\n`);
+      if (mode !== 'off') await writeFile(join(workspace, '.env'), 'GENU_CODEMODE=1\n');
+      const flags = ['--no-env-file', '--no-install'];
+      if (mode === 'cancel') {
+        const preload = join(workspace, 'observe.mjs');
+        // The call is emitted inside indexOf's argument conversion, before its synchronous search.
+        await writeFile(preload, `import { writeSync } from 'node:fs';
+import { CodemodeSandbox } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-codemode'))};
+const { start, close } = CodemodeSandbox.prototype;
+CodemodeSandbox.prototype.start = function (code, options) {
+  const run = start.call(this, code, { ...options, onCall(call) {
+    writeSync(1, 'indexOf entered\\n');
+    options.onCall(call);
+  } });
+  void run.result.then(result => writeSync(1, 'Script result: ' + (result.ok ? 'ok' : result.error.kind) + '\\n'));
+  return run;
+};
+CodemodeSandbox.prototype.close = async function () {
+  await close.call(this);
+  writeSync(1, 'Sandbox closed\\n');
+};
+`);
+        flags.push(`--preload=${preload}`);
+      }
+      const child = spawn(process.execPath, [...flags, fileURLToPath(new URL('../src/chat.ts', import.meta.url))], {
+        cwd: workspace, env: { HOME: workspace, TMPDIR: workspace, GENU_MODELS_FILE: './models.json', CHAT_DATA_DIR: state, NO_COLOR: '1' },
+      });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      const closed = once(child, 'close');
+      try {
+        child.stdin.write('What does sample.txt say?\n');
+        const ready = mode === 'cancel' ? () => stdout.includes('indexOf entered\n') : () => stdout.split('you>').length >= 3;
+        await until(() => ready() || child.exitCode !== null || child.signalCode !== null, 8000);
+        assert.ok(ready(), `Codemode ${mode} did not reach ${mode === 'cancel' ? 'indexOf' : 'the next prompt'}: ${stdout}\n${stderr}`);
+        assert.equal(child.exitCode, null);
+        assert.equal(child.signalCode, null);
+        const stop = mode === 'cancel' ? 'SIGINT' : '/quit';
+        if (mode === 'cancel') assert.ok(child.kill('SIGINT'));
+        else child.stdin.write('/quit\n');
+        let expired = false;
+        const deadline = setTimeout(() => { expired = true; child.kill('SIGKILL'); }, 4000);
+        try {
+          const status = await closed;
+          assert.equal(expired, false, `Codemode ${mode} needed a deadline kill after ${stop} (status ${JSON.stringify(status)}): ${stdout}\n${stderr}`);
+          assert.deepEqual(status, [0, null], `Codemode ${mode} did not exit cleanly after ${stop}: ${stdout}\n${stderr}`);
+        } finally { clearTimeout(deadline); }
+        assert.equal(stderr, '');
+        if (modelFailure) throw modelFailure;
+        if (mode === 'cancel') {
+          assert.match(stdout, /Script result: aborted\n[\s\S]*Sandbox closed\n/);
+          assert.equal(requests, 1);
+        } else {
+          assert.equal(requests, 2);
+          assert.ok(stdout.includes(`agent> File says ${marker}`), stdout);
+          assert.ok(existsSync(join(state, 'state.sqlite')));
+        }
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await closed;
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+}
+
 test('host-cwd-alias: real bootstrap preserves canonical cwd and rejects a different directory', { timeout: 12000 }, async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'genu-bootstrap-alias-')));
   t.after(() => rm(directory, { recursive: true, force: true }));

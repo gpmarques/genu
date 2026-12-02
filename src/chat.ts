@@ -2,6 +2,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
 import type { Context } from '@earendil-works/chord';
+import type { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import type { AgentChange, Storage } from '@earendil-works/pi-durable';
 import type { Model, Models } from '@earendil-works/pi-ai';
 import type { Application } from './application.ts';
@@ -163,6 +164,7 @@ export async function loadHostModels(launchCwd: string, environment: NodeJS.Proc
 async function main() {
   let context: Context | undefined;
   let storage: Storage | undefined;
+  let sandbox: CodemodeSandbox | undefined;
   let transferred = false;
   let application: Application | undefined;
   let applicationDiagnostic: ((error: unknown) => string | undefined) | undefined;
@@ -189,6 +191,12 @@ async function main() {
       context = BACKGROUND_CONTEXT;
       const registry = createRegistry();
       registry.install(CodingTools);
+      if (process.env.GENU_CODEMODE === '1') {
+        const { CodemodeSandbox } = await import('@earendil-works/pi-codemode');
+        const { createCodemodeExtension } = await import('@earendil-works/pi-durable/codemode');
+        sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
+        registry.install(createCodemodeExtension({ sandbox, models: false }));
+      }
       const project = fileURLToPath(new URL('..', import.meta.url));
       const stateDir = resolve(process.env.CHAT_DATA_DIR || join(project, '.genu'));
       await mkdir(stateDir, { recursive: true });
@@ -220,6 +228,8 @@ async function main() {
       if (application && context) await application.close(context);
       else if (storage && !transferred && context) await storage.close(context);
     } catch (error) { errors.push(error); }
+    try { await sandbox?.close(); }
+    catch (error) { errors.push(error); }
   }
   if (errors.length) {
     for (const error of errors) {
@@ -230,5 +240,7 @@ async function main() {
     process.stderr.write(`genu failed (${errors.length} operation/cleanup error${errors.length === 1 ? '' : 's'}). No input was automatically resubmitted.\n`);
     process.exitCode = 1;
   }
+  // Give pending writes time before cutting off a QuickJS worker that outlives sandbox.close() on Bun 1.4.4.
+  if (sandbox) setTimeout(() => process.exit(process.exitCode ?? 0), 500).unref();
 }
 if (import.meta.main) await main();

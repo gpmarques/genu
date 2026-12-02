@@ -31,6 +31,7 @@ From another working directory, keep that flag before the source path. The Host 
 - `GENU_MODELS_FILE`: The catalog path. The default is `.genu/models.json` relative to the launch working directory. Relative overrides use that same directory. `CHAT_DATA_DIR` does not change this lookup.
 - `LLAMA_BASE_URL`: Used only by a provider that declares `baseUrlEnv: "LLAMA_BASE_URL"`. An absent variable uses each descriptor URL. An empty or invalid override fails startup.
 - `LLAMA_API_KEY`: Used only by a provider that declares `apiKeyEnv: "LLAMA_API_KEY"`. A declared key must be nonempty. `apiKeyEnv: null` explicitly uses a keyless placeholder and ignores ambient keys.
+- `GENU_CODEMODE`: Set to `1` in the shell or in the launch directory's `.env` to enable Codemode. Any other value leaves it off.
 - `CHAT_DATA_DIR`: The state directory. The default is `.genu` in this project, with database `state.sqlite`.
 - `NO_COLOR`, `FORCE_COLOR`, `TERM`: Terminal color behavior. `NO_COLOR` takes precedence, and `FORCE_COLOR=0` disables color.
 
@@ -39,6 +40,16 @@ Keep exact provider/model pairs for every saved Conversation in the catalog. For
 Custom descriptors support exactly `openai-completions`. Declare ID, name, provider, API, URL, input capabilities, reasoning, context/output limits, and all four cost fields. The example shows the complete shape. Unknown fields, headers, compatibility overrides, duplicate pairs, invalid URLs, and invalid limits fail before the store opens. Descriptors are operator-supplied metadata, not compatibility proof.
 
 Optional `builtinProviders` accepts only `openai`, `anthropic`, and `openrouter`. Enable each explicitly and supply its corresponding `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`. Native OpenAI uses Responses, not local Completions. No built-in is enabled by default. Native model catalogs stay offline. No global credential files, OAuth, executable credentials, ambient federation, or discovery are used. Credentials stay runtime-only, outside the JSON file and saved agent. Errors do not print raw native causes or secrets.
+
+## Codemode
+
+Codemode lets the model write JavaScript that calls Genu's existing tools. To enable it for a run, start Genu with `GENU_CODEMODE=1 bun run chat:resume:llama`. The model can still call the tools directly. The script runs in QuickJS with a 256 MiB heap limit and no extra model helpers.
+
+The script can call `read`, `write`, `edit`, and `bash` with your usual local user permissions. The sandbox limits the script itself. It does not restrict the files or commands that these tools can access.
+
+The terminal shows the program under `codemode>`, with indented tool steps and live progress. It shows the script result before the model reply. Fast tools can show only their final status. The terminal limits long text, escapes control characters, and does not open saved output files.
+
+If work is unfinished, restart with the same Codemode setting and runtime versions. Genu uses native recovery and does not resubmit the input.
 
 ## Saved Conversations
 
@@ -71,7 +82,7 @@ Type the exact `DELETE <id>` text. Empty or wrong input, EOF, and interrupt canc
 
 Run only one genu instance per state directory. This is an operating precondition, not an enforced guarantee. There is no startup lock or automatic refusal of another process. Independent concurrent runtime owners are unsupported. Multiple logical Clients attached to one Application are different: they share one native Harness and store.
 
-Logical deletion also assumes the fixed native built-ins plus CodingTools, a healthy sole owner, no escaped native handles, and no registry mutation. The check is not universal native quiescence. Custom tasks can retain work after a terminal commit and invalidate it. A host with such tasks must not use this deletion guarantee without a separate review.
+Logical deletion assumes Genu's fixed native tools and extensions, a healthy sole owner, no escaped native handles, and no registry mutation. Codemode leaves the unfinished-work checks unchanged. The check is not universal native quiescence. Custom tasks can retain work after a terminal commit and invalidate it. A host with such tasks must not use this deletion guarantee without a separate review.
 
 Fresh state uses native root ID 1. Later startup follows the saved nondeleted selection, even when root leaves normal use. Each saved model, extension/tool selection, and working directory remains authoritative on reopen. Startup checks the selected Conversation and every Conversation with recovering work before dispatch. A missing saved reference fails without substitution, history erasure, or input resubmission. Paused native opening can still update task bookkeeping or retain an interrupted partial answer. Reopen an idle Conversation to display only its latest successfully answered input once. Earlier messages and thinking remain in native context, not in terminal replay.
 
@@ -122,7 +133,11 @@ bun run typecheck
 bun run test
 ```
 
-The local TypeScript 6.0.3 compiler strictly checks all 12 production, test and fixture files and emits no files. The current default suite has 140 cases across Application, Terminal, Host, and Runner. The [test audit results](docs/plans/test-audit/results.md) record the two removals and pending preservation review. All three slices passed fresh independent review and parent acceptance under delegated authority. Fresh S3 reviewer `genu-s3-fresh-review` returned APPROVE with no findings. Its strict check and all 142 default cases passed once. The count retains the accepted 111-case S2 baseline and adds 15 Application cases and 16 Terminal cases. One old negative command input now uses malformed rename syntax because valid rename is part of S3. Its assertions and deadlines remain unchanged. This accepts the feature/offline milestone, not full original Product acceptance. See [Conversation verification](docs/plans/conversations-models/verification.md) for the checks and review boundary, separate from the older migration result. `skipLibCheck` skips validation of all `.d.ts` files. This reviewed limitation avoids changing the native dependency graph for an absent optional Google MCP peer; it is not proof that every vendor declaration is sound. The migration verification includes real Genu/native call negative controls and a diagnostic-only check with that flag disabled. See [compiler policy](docs/plans/typescript-bun/declaration-policy-review.md) and [migration evidence](docs/plans/typescript-bun/verification.md).
+The local TypeScript 6.0.3 compiler strictly checks all 12 production, test and fixture files and emits no files. The current default suite has 150 cases across Application, Terminal, Host, and Runner. The seven focused Codemode terminal tests passed. They cover live output, recovery of saved results, and calls to unavailable tools. Three CLI cases use a private loopback model adapter. They cover a direct read by default, a scripted read when Codemode is enabled, and SIGINT during a synchronous QuickJS search. Both read cases send `/quit` without closing stdin. The active cancellation case has a 4-second exit deadline.
+
+A temporary shutdown probe on macOS with Bun 1.4.4 enlarged a Terminal write to 1 MiB. It started reading from the pipe 100 ms after SIGINT and read once per millisecond. Immediate exit delivered 8,151 of 1,048,576 bytes. With no fallback, the active worker kept the process alive past the test deadline. With the 500 ms fallback after cleanup, the slow reader received all 1,048,576 bytes. When the reader stayed blocked until exit, Genu still exited with status 0 and delivered only the 8,151 bytes already in the pipe.
+
+The [test audit results](docs/plans/test-audit/results.md) record the two removals and pending preservation review. All three slices passed fresh independent review and parent acceptance under delegated authority. Fresh S3 reviewer `genu-s3-fresh-review` returned APPROVE with no findings. Its strict check and all 142 default cases passed once. The count retains the accepted 111-case S2 baseline and adds 15 Application cases and 16 Terminal cases. One old negative command input now uses malformed rename syntax because valid rename is part of S3. Its assertions and deadlines remain unchanged. This accepts the feature/offline milestone, not full original Product acceptance. See [Conversation verification](docs/plans/conversations-models/verification.md) for the checks and review boundary, separate from the older migration result. `skipLibCheck` skips validation of all `.d.ts` files. This reviewed limitation avoids changing the native dependency graph for an absent optional Google MCP peer; it is not proof that every vendor declaration is sound. The migration verification includes real Genu/native call negative controls and a diagnostic-only check with that flag disabled. See [compiler policy](docs/plans/typescript-bun/declaration-policy-review.md) and [migration evidence](docs/plans/typescript-bun/verification.md).
 
 Real acceptance is separate and explicitly calls the supplied localhost server. It retains timestamped evidence under `.test-output/acceptance-*`. It does not change the server. Missing prerequisites fail checks rather than count as skipped passes.
 
@@ -169,6 +184,6 @@ If thinking is absent or appears only as one completed block, do not mark the st
 
 ## Dependency provenance
 
-Direct dependencies are pinned to Pi AI, pi-durable, and Chord 1.2.0, plus `@inquirer/input` 5.1.7. Earendil Works packages declare MIT licensing. Inquirer includes an MIT license with copyright 2025 Simon Boudrias. Preserve the installed packages' applicable copyright and permission notices when redistributing them.
+Direct dependencies are pinned to Pi AI, pi-durable, and Chord 1.2.0, plus `@earendil-works/pi-codemode` 1.5.0 and `@inquirer/input` 5.1.7. Earendil Works packages declare MIT licensing. Inquirer includes an MIT license with copyright 2025 Simon Boudrias. Preserve the installed packages' applicable copyright and permission notices when redistributing them.
 
 This is a newly authored native integration. It imports its own local dependencies. Demo modules, fixtures, tests, drivers, and prose were not copied or adapted. Demo behavior and the approved pinned-source evidence informed the requirements, not source reuse.

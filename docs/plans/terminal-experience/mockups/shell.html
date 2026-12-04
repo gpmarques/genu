@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Genu in the shell | Genu Gate 1 mockup</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #11151b;
+      color: #ebeff5;
+      font: 100%/1.5 system-ui, sans-serif;
+    }
+
+    body { margin: 0; }
+    main { max-width: 48rem; margin: 0 auto; padding: 2rem 1rem; }
+    h1 { margin: 0; }
+    a { color: #9bd6ff; }
+
+    pre {
+      padding: 1rem;
+      border: 1px solid #536174;
+      border-radius: 0.5rem;
+      background: #1b222d;
+      font: 1rem/1.55 ui-monospace, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .entry { color: #9bd6ff; }
+    .stage { color: #cbd1db; font-style: italic; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Genu in the shell</h1>
+    <p>After you install Genu, open it in the folder where you work.</p>
+    <p>Gate 1 mockup. Commands, chat IDs, and spacing are examples. Italic text in brackets is a review note.</p>
+    <p><a href="chat.html">See Atlas and Cedar open in two terminals</a></p>
+
+    <h2>Terminal 1: Help and setup</h2>
+    <pre aria-label="Shell help and model setup transcript"><span class="entry">~/work/atlas $ genu</span>
+Genu did not open a chat. It found no model configuration.
+Run genu --help for model setup.
+
+<span class="entry">~/work/atlas $ genu --help</span>
+genu                  Resume the last chat in this folder.
+                      Start a new chat if this folder has none.
+genu chats [text]     List or search saved chats in this folder.
+                      Search titles, folders, and saved messages.
+                      Add --all to include other folders.
+genu --resume         Choose a saved chat by title and folder.
+
+For model setup, follow “Connect a model” in the Genu guide: <span class="stage">[guide link]</span>
+Send messages inside a chat.
+
+<span class="stage">[You connect a model once using the setup guide.]</span>
+<span class="entry">~/work/atlas $ genu</span>
+New chat: 1
+Chat folder: ~/work/atlas
+Model: Qwen3
+Type /help for chat commands.</pre>
+
+    <h2>Terminal 2: Open Cedar</h2>
+    <pre aria-label="Cedar startup transcript"><span class="stage">[Atlas stays open in Terminal 1. Cedar uses the same model connection.]</span>
+<span class="entry">~/work/cedar $ genu</span>
+New chat: 1
+Chat folder: ~/work/cedar
+Model: Qwen3
+Type /help for chat commands.</pre>
+
+    <h2 id="third-terminal">Terminal 3: Find saved chats</h2>
+    <p>Listing and searching do not start a chat, change saved chats, or contact the model.</p>
+    <pre aria-label="Saved chats and second Atlas window transcript"><span class="stage">[Atlas and Cedar are open in Terminals 1 and 2. Both chats have replied.]</span>
+<span class="entry">~/work/atlas $ genu chats</span>
+Workspace: /Users/sam/work/atlas
+ID   Title
+1    Atlas README
+
+<span class="entry">~/work/atlas $ genu chats --all "one sentence"</span>
+Workspace: /Users/sam/work/atlas
+ID   Title
+1    Atlas README
+     Reply: Start with one sentence that says what Atlas does.
+
+Workspace: /Users/sam/work/cedar
+ID   Title
+1    Cedar README
+     Reply: Use one sentence to explain what Cedar does. …
+
+<span class="entry">~/work/atlas $ genu</span>
+This workspace has a chat open in another terminal.
+Use that window, or type /quit there and try again.</pre>
+
+    <h2 id="resume-picker">Choose a saved Atlas chat from Cedar</h2>
+    <p>The picker starts with chats in the current workspace. Typing filters the displayed list by title or folder.</p>
+    <pre aria-label="Saved chat picker transcript"><span class="stage">[In Terminal 3, you change to Cedar. Both chats are still open.]</span>
+<span class="entry">~/work/atlas $ cd ../cedar</span>
+<span class="entry">~/work/cedar $ genu --resume</span>
+Resume a chat | Current workspace
+Filter by title or folder:
+› Cedar README   /Users/sam/work/cedar
+Tab: switch scope | ↑/↓: move | Enter: open | Escape: cancel
+
+<span class="stage">[You press Tab to see all workspaces.]</span>
+Resume a chat | All workspaces
+Filter by title or folder:
+  Atlas README   /Users/sam/work/atlas
+› Cedar README   /Users/sam/work/cedar
+
+<span class="stage">[You press Escape. The shell returns without opening a chat.]</span>
+<span class="entry">~/work/cedar $ genu --resume</span>
+<span class="stage">[You press Tab again and type “Atlas” to filter the list.]</span>
+Resume a chat | All workspaces
+Filter by title or folder: Atlas
+› Atlas README   /Users/sam/work/atlas
+
+<span class="stage">[You press Enter.]</span>
+Atlas is already open in another terminal: /Users/sam/work/atlas
+Use that window, or type /quit there and try again.
+
+<span class="stage">[Cedar keeps working in Terminal 2. You type /quit in Atlas in Terminal 1.]</span>
+<span class="entry">~/work/cedar $ genu --resume</span>
+<span class="stage">[You press Tab, select Atlas README in /Users/sam/work/atlas, and press Enter.]</span>
+Opened chat: Atlas README
+Shell folder: ~/work/cedar
+Chat folder: ~/work/atlas
+Model: Qwen3
+Type /help for chat commands.
+
+<span class="entry">you&gt;</span></pre>
+  </main>
+</body>
+</html>

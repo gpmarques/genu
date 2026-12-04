@@ -7,6 +7,7 @@ import { withCancel, awaitWithContext } from '@earendil-works/chord/context';
 import type { Context } from '@earendil-works/chord';
 import type { TaskId } from '@earendil-works/pi-durable';
 import { isManagementFailure, type Application, type Answer, type Client, type View } from './application.ts';
+import { singleLine } from './conversations.ts';
 
 export type TerminalStreams = {
   input: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -14,6 +15,14 @@ export type TerminalStreams = {
 };
 type Segment = { thinking: string; text: string; tools: Map<string, string>; finalId?: Answer['entryId'] };
 type Script = { sourceShown?: boolean; resultId?: Answer['entryId']; steps: Map<string, { status: string; output: string }> };
+const chatHelp = `Chat commands:
+  /help                 Show these commands.
+  /new [title]          Start a chat in this workspace.
+  /list                 List chats in this store.
+  /open <id>            Open a saved chat by its ID.
+  /rename <id> <title>  Change a chat title.
+  /delete <id>          Hide a chat after confirmation. Its data stays saved.
+  /quit                 Close this chat window.`;
 
 function bounded(text: string) {
   return text.length <= 4096 ? text : `${text.slice(0, 4096)}\n[truncated]\n`;
@@ -84,7 +93,8 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
 /**
  * A Client. It receives no native Storage or Harness handles.
  */
-export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context, onStop?: () => void): Promise<void> {
+export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context,
+  onStop?: () => void, shellFolder?: string): Promise<void> {
   const local = withCancel(context);
   const signal = local.context.abortSignal!;
   const segments = new Map<TaskId, Segment>();
@@ -262,8 +272,15 @@ export async function runTerminal(application: Application, { input, output }: T
       if (initial) {
         initial = false;
         newLine();
-        print('conversation', `${view.conversation.id}: ${view.conversation.title} (current)`);
+        const title = view.location ? singleLine(view.conversation.title, 240) : view.conversation.title;
+        print('conversation', `${view.conversation.id}: ${title} (current)`);
         newLine();
+        if (view.location) {
+          const { cwd, model } = view.location;
+          write(`Workspace: ${singleLine(cwd)}\n`);
+          if (shellFolder !== undefined && shellFolder !== cwd) write(`Shell folder: ${singleLine(shellFolder)}\n`);
+          write(`Model: ${singleLine(`${model.provider}/${model.modelId}`, 240)}\n`);
+        }
       }
       render(view);
     };
@@ -293,6 +310,7 @@ export async function runTerminal(application: Application, { input, output }: T
     const lines = reader?.[Symbol.asyncIterator]();
     attachment = await application.attach(application.defaultConversationId, observer(activeToken), local.context);
     watchEnd(attachment, activeToken);
+    if (shellFolder !== undefined) write('Type /help for chat commands.\n');
     let nextLine = lines?.next();
     void nextLine?.catch(() => {});
     async function readLine(name: string): Promise<string | undefined> {
@@ -334,9 +352,13 @@ export async function runTerminal(application: Application, { input, output }: T
         const command = /^(\/\S+)(?: +(.*))?$/u.exec(text);
         const name = command?.[1], argument = command?.[2];
         if (name === '/quit' && argument === undefined) break;
+        if (name === '/help' && argument === undefined) {
+          print('help', chatHelp); newLine();
+          continue;
+        }
         if (!command || (name !== '/new' && name !== '/list' && name !== '/open' && name !== '/rename' && name !== '/delete') ||
             (name === '/list' && argument !== undefined)) {
-          commandError('Use /new [title], /list, /open <id>, /rename <id> <title>, /delete <id>, or /quit.');
+          commandError('Use /new [title], /list, /open <id>, /rename <id> <title>, /delete <id>, or /quit. Type /help for details.');
           continue;
         }
         const rename = name === '/rename' ? /^(\S+) +(.+)$/u.exec(argument ?? '') : undefined;

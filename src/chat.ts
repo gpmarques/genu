@@ -1,6 +1,10 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { resolve, join } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
+import { checkStore, existingStateRoot, stateRoot, UnsafeStore, workspaceKey } from './workspaces.ts';
+import { SAVED_CHAT_UNAVAILABLE } from './conversations.ts';
+import type { ResumeChoice } from './picker.ts';
 import type { Context } from '@earendil-works/chord';
 import type { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import type { AgentChange, Storage } from '@earendil-works/pi-durable';
@@ -110,12 +114,13 @@ function parseModelsFile(value: unknown): ModelsFile {
 }
 
 /** Loads only explicit application configuration. Importing this Module starts no Host resources. */
-export async function loadHostModels(launchCwd: string, environment: NodeJS.ProcessEnv): Promise<{ models: Models; agent: AgentChange }> {
+export async function loadHostModels(launchCwd: string, environment: NodeJS.ProcessEnv,
+  defaultCatalog = '.genu/models.json'): Promise<{ models: Models; agent: AgentChange }> {
   try {
     const path = environment.GENU_MODELS_FILE;
     if (path !== undefined && !path.trim()) invalid('GENU_MODELS_FILE');
     let text: string;
-    try { text = await readFile(resolve(launchCwd, path ?? '.genu/models.json'), 'utf8'); }
+    try { text = await readFile(resolve(launchCwd, path ?? defaultCatalog), 'utf8'); }
     catch (cause) { throw new ConfigurationFailure('ModelsFileUnavailable', 'GENU_MODELS_FILE', cause); }
     let value: unknown;
     try { value = JSON.parse(text); }
@@ -161,26 +166,74 @@ export async function loadHostModels(launchCwd: string, environment: NodeJS.Proc
   }
 }
 
-async function main() {
+class InstalledFailure extends Error {}
+const setupMessage = 'Genu did not open a chat. Model setup is missing or invalid. Run genu --help for model setup.';
+function codeOf(error: unknown) {
+  return error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+}
+async function claimStore(file: string, existing = false): Promise<() => void> {
+  const { DatabaseSync } = await import('node:sqlite');
+  if (existing) requirePickedStore(file);
+  else checkStore(file);
+  const owner = new DatabaseSync(`${file}.owner.sqlite`, { timeout: 0 });
+  try { owner.exec('BEGIN IMMEDIATE'); }
+  catch (error) {
+    owner.close();
+    if (error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number' &&
+        [5, 6].includes(error.errcode & 0xff)) { // SQLite BUSY or LOCKED, including extended codes.
+      throw new InstalledFailure('This workspace has a chat open in another terminal. Use that window, or type /quit there and try again.');
+    }
+    throw error;
+  }
+  return () => owner.close(); // Closing rolls back the empty reservation, including after a process kill.
+}
+
+async function validatePickedFolder(folder: string) {
+  try { if (await realpath(folder) === folder && (await stat(folder)).isDirectory()) return; }
+  catch { /* A missing or inaccessible folder is not a usable workspace. */ }
+  throw new InstalledFailure('Genu cannot open the saved workspace folder. Restore it, or run genu --resume to choose another chat.');
+}
+
+function requirePickedStore(file: string) {
+  if (!lstatSync(dirname(file), { throwIfNoEntry: false }) || !checkStore(file)) {
+    throw new InstalledFailure(SAVED_CHAT_UNAVAILABLE);
+  }
+}
+
+export async function runHost(installation?: { home: string; choice?: ResumeChoice }): Promise<number> {
   let context: Context | undefined;
   let storage: Storage | undefined;
   let sandbox: CodemodeSandbox | undefined;
   let transferred = false;
   let application: Application | undefined;
-  let applicationDiagnostic: ((error: unknown) => string | undefined) | undefined;
+  let applicationDiagnostic: ((error: unknown, installed?: boolean) => string | undefined) | undefined;
+  let release: (() => void) | undefined;
   const errors: unknown[] = [];
   try {
     if (process.versions.bun !== '1.4.4') {
       process.stderr.write('genu requires Bun 1.4.4.\n');
-      process.exitCode = 1;
+      return 1;
     } else {
-      try { process.loadEnvFile('.env'); }
-      catch (error) {
-        if (!(error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error;
+      if (!installation) {
+        try { process.loadEnvFile('.env'); }
+        catch (error) { if (codeOf(error) !== 'ENOENT') throw error; }
       }
+      const choice = installation?.choice;
+      let picked: { root: string; file: string } | undefined;
+      if (choice && installation) {
+        await validatePickedFolder(choice.folder);
+        const root = existingStateRoot(installation.home);
+        if (root === undefined) throw new InstalledFailure(SAVED_CHAT_UNAVAILABLE);
+        const file = join(root, workspaceKey(choice.folder), 'state.sqlite');
+        requirePickedStore(file);
+        picked = { root, file };
+      }
+      const launchCwd = process.cwd();
+      const installed = installation && { folder: choice?.folder ?? await realpath(launchCwd), id: choice?.id };
+      const defaultCatalog = installation && resolve(installation.home, '.config/genu/models.json');
       // Value imports must follow settings loading, including import-time terminal configuration.
+      const { models, agent } = await loadHostModels(launchCwd, process.env, defaultCatalog);
       const { BACKGROUND_CONTEXT, withCancel } = await import('@earendil-works/chord/context');
-      const { models, agent } = await loadHostModels(process.cwd(), process.env);
       const { createRegistry } = await import('@earendil-works/pi-durable');
       const { CodingTools } = await import('@earendil-works/pi-durable/tools');
       const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
@@ -197,13 +250,37 @@ async function main() {
         sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
         registry.install(createCodemodeExtension({ sandbox, models: false }));
       }
-      const project = fileURLToPath(new URL('..', import.meta.url));
-      const stateDir = resolve(process.env.CHAT_DATA_DIR || join(project, '.genu'));
-      await mkdir(stateDir, { recursive: true });
-      // Operating precondition: only one running genu instance uses this store. No cross-process guard.
-      storage = await openNodeSqliteStorage(join(stateDir, 'state.sqlite'));
+      let file: string;
+      if (picked && choice && installation) {
+        file = picked.file;
+        release = await claimStore(file, true);
+        await validatePickedFolder(choice.folder);
+        const currentRoot = existingStateRoot(installation.home);
+        if (currentRoot === undefined) throw new InstalledFailure(SAVED_CHAT_UNAVAILABLE);
+        if (currentRoot !== picked.root) throw new UnsafeStore();
+        requirePickedStore(file);
+      } else if (installation && installed) {
+        const path = stateRoot(installation.home);
+        await mkdir(path, { recursive: true });
+        const root = await realpath(path);
+        const directory = join(root, workspaceKey(installed.folder));
+        try { await mkdir(directory); }
+        catch (error) { if (codeOf(error) !== 'EEXIST') throw error; }
+        file = join(directory, 'state.sqlite');
+        release = await claimStore(file);
+        if (await realpath(root) !== root || await realpath(launchCwd) !== installed.folder ||
+            !(await stat(installed.folder)).isDirectory()) throw new UnsafeStore();
+        checkStore(file);
+      } else {
+        const project = fileURLToPath(new URL('..', import.meta.url));
+        const stateDir = resolve(process.env.CHAT_DATA_DIR || join(project, '.genu'));
+        await mkdir(stateDir, { recursive: true });
+        // The source entry keeps its existing single-owner operating precondition.
+        file = join(stateDir, 'state.sqlite');
+      }
+      storage = await openNodeSqliteStorage(file);
       transferred = true;
-      application = await openApplication({ models, registry, storage, agent }, context);
+      application = await openApplication({ models, registry, storage, agent, installed }, context);
       const terminal = withCancel(context);
       const owned = application;
       let stopping: Promise<void> | undefined;
@@ -216,7 +293,8 @@ async function main() {
         terminal.cancel();
         startClose();
       });
-      try { await runTerminal(owned, { input: process.stdin, output: process.stdout }, terminal.context, startClose); }
+      try { await runTerminal(owned, { input: process.stdin, output: process.stdout }, terminal.context, startClose,
+        installed ? launchCwd : undefined); }
       finally {
         terminal.cancel();
         startClose();
@@ -230,17 +308,31 @@ async function main() {
     } catch (error) { errors.push(error); }
     try { await sandbox?.close(); }
     catch (error) { errors.push(error); }
+    try { release?.(); }
+    catch (error) { errors.push(error); }
   }
   if (errors.length) {
-    for (const error of errors) {
-      const message = error instanceof ConfigurationFailure ? error.message : applicationDiagnostic?.(error);
-      if (message) process.stderr.write(`${message}\n`);
+    if (installation) {
+      const error = errors[0];
+      // The catalog loader wraps import failures to preserve the source command's diagnostics.
+      const code = codeOf(error instanceof ConfigurationFailure ? error.cause : error);
+      const missingDependency = !storage && (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND');
+      const message = missingDependency ? 'Genu could not find its installed files. Repeat the install steps in the Genu README.' :
+        error instanceof ConfigurationFailure ? setupMessage : error instanceof InstalledFailure || error instanceof UnsafeStore ? error.message :
+        applicationDiagnostic?.(error, true) ?? 'Genu could not finish the chat session. Run genu --help. No input was automatically resubmitted.';
+      process.stderr.write(`${message}\n`);
+    } else {
+      for (const error of errors) {
+        const message = error instanceof ConfigurationFailure ? error.message : applicationDiagnostic?.(error);
+        if (message) process.stderr.write(`${message}\n`);
+      }
+      // Native/provider error messages can contain request credentials. Do not print them.
+      process.stderr.write(`genu failed (${errors.length} operation/cleanup error${errors.length === 1 ? '' : 's'}). No input was automatically resubmitted.\n`);
     }
-    // Native/provider error messages can contain request credentials. Do not print them.
-    process.stderr.write(`genu failed (${errors.length} operation/cleanup error${errors.length === 1 ? '' : 's'}). No input was automatically resubmitted.\n`);
-    process.exitCode = 1;
   }
+  const status = errors.length ? 1 : 0;
   // Give pending writes time before cutting off a QuickJS worker that outlives sandbox.close() on Bun 1.4.4.
-  if (sandbox) setTimeout(() => process.exit(process.exitCode ?? 0), 500).unref();
+  if (sandbox) setTimeout(() => process.exit(status), 500).unref();
+  return status;
 }
-if (import.meta.main) await main();
+if (import.meta.main) process.exitCode = await runHost();

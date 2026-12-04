@@ -1,20 +1,897 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough, Writable } from 'node:stream';
-import { mkdtemp, rm, mkdir, cp, copyFile, writeFile, symlink, readFile, realpath, stat } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, cp, copyFile, writeFile, symlink, link, readFile, realpath, stat, readdir, rename } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn, fork } from 'node:child_process';
+import { spawn, fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
-import { ROOT_CONVERSATION_ID as rootId } from '@earendil-works/pi-durable';
-import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
+import { Harness, defineDoc, defineExtension, defineTool, ROOT_CONVERSATION_ID as rootId,
+  type ConversationId, type DocumentId, type EntryId, type SubmissionId, type TaskId } from '@earendil-works/pi-durable';
+import { InMemoryCredentialStore, Type } from '@earendil-works/pi-ai';
 import { fixture, hostCatalog, until, isRecordedEvent, type RecordedEvent } from './fixtures/provider.ts';
 import { openApplication } from '../src/application.ts';
 import { runTerminal } from '../src/terminal.ts';
+
+test('installed help runs from a separate workspace without creating state', { skip: process.platform === 'win32' }, async t => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'genu installed ')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const home = join(directory, 'home');
+  const bin = join(home, '.local', 'bin');
+  const install = join(home, '.local', 'share', 'genu');
+  const workspace = join(directory, 'workspace');
+  await mkdir(bin, { recursive: true });
+  await mkdir(install, { recursive: true });
+  await mkdir(workspace);
+  const project = fileURLToPath(new URL('..', import.meta.url));
+  await symlink(join(project, 'bin', 'genu'), join(bin, 'genu'));
+  await symlink(process.execPath, join(bin, 'bun'));
+  await cp(join(project, 'src'), join(install, 'src'), { recursive: true });
+  const guide = join(install, 'README.md');
+  await copyFile(join(project, 'README.md'), guide);
+  await writeFile(join(workspace, '.env'), 'GENU_TEST_DOTENV=not-for-installed-genu\n');
+  await writeFile(join(workspace, 'bunfig.toml'), 'preload = ["./caller-preload.mjs"]\n');
+  await writeFile(join(workspace, 'caller-preload.mjs'), `import { writeFileSync } from 'node:fs';
+writeFileSync('caller-preload-ran', '');
+console.log('CALLER_PRELOAD_RAN');`);
+  await writeFile(join(workspace, 'probe.mjs'), `import { writeFileSync } from 'node:fs';
+writeFileSync('launch.json', JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(1),
+  flags: process.execArgv, loadedDotenv: 'GENU_TEST_DOTENV' in process.env }));`);
+  const run = (...args: string[]) => spawnSync('/bin/sh', ['-c', 'exec genu "$@"', 'sh', ...args], {
+    cwd: workspace, encoding: 'utf8', timeout: 5000,
+    // Keep the runtime's transpiler cache separate from the state this fixture checks.
+    env: { HOME: home, PATH: bin, BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(directory, 'cache'),
+      BUN_OPTIONS: '--preload=./probe.mjs', CHAT_DATA_DIR: join(workspace, 'shell-state') },
+  });
+  const result = run('--help');
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /^Usage: genu\n       genu --help\n       genu chats \[--all\] \[text\]\n       genu --resume \[text\]\n/);
+  assert.match(result.stdout, /Tab switches scope, Up\/Down move, Enter opens, Esc\/Ctrl\+C cancel\./);
+  assert.ok(result.stdout.includes(`For model setup, read “Connect a model” in ${join(install, 'README.md')}.`));
+  const launch = JSON.parse(await readFile(join(workspace, 'launch.json'), 'utf8'));
+  const entry = join(install, 'src', 'cli.ts');
+  assert.equal(launch.cwd, workspace);
+  assert.deepEqual(launch.argv, [entry, '--help']);
+  assert.ok(launch.flags.includes('--no-env-file'));
+  assert.ok(launch.flags.includes('--no-install'));
+  assert.equal(launch.loadedDotenv, false);
+  assert.deepEqual(await readdir(home), ['.local']);
+  const setupError = 'Genu did not open a chat. Model setup is missing or invalid. Run genu --help for model setup.';
+  expectError(run(), 1, setupError);
+  assert.equal(existsSync(join(home, '.config')), false);
+
+  function expectError(result: ReturnType<typeof run>, status: number, message: string) {
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, `${message}\n`);
+  }
+  const ttyError = 'genu --resume needs an interactive terminal. Run genu chats to list saved chats without one.';
+  expectError(run('--resume', 'saved text'), 1, ttyError);
+  expectError(run('--resume', '--', '-saved'), 1, ttyError);
+  for (const args of [['chats', '--'], ['chats', '--all', '--all'], ['chats', 'a', 'b'], ['chats', '--', ' '],
+    ['chats', 'line\nbreak'], ['chats', 'direction\u202e'], ['--resume', '--'], ['--resume', '-saved'], ['--resume', 'a', 'b'],
+    ['open', '1'], ['--workspace', 'Atlas'], ['--help', 'extra argument']]) {
+    expectError(run(...args), 2, 'Invalid command. Run genu --help.');
+  }
+  const reinstallError = 'Genu could not find its installed files. Repeat the install steps in the Genu README.';
+  await t.test('missing installed guide', async () => {
+    await rm(guide);
+    try { expectError(run('--help'), 1, reinstallError); }
+    finally { await copyFile(join(project, 'README.md'), guide); }
+  });
+  await t.test('valid catalog with no installed runtime dependencies', async () => {
+    const catalog = join(home, '.config/genu/models.json');
+    await mkdir(dirname(catalog), { recursive: true });
+    await writeFile(catalog, '{');
+    expectError(run(), 1, setupError);
+    await writeFile(catalog, JSON.stringify(hostCatalog()));
+    expectError(run(), 1, reinstallError);
+  });
+  const helper = join(install, 'src', 'conversations.ts');
+  await rm(helper);
+  expectError(run('--help'), 1, reinstallError);
+  expectError(run(), 1, reinstallError);
+  await copyFile(join(project, 'src', 'conversations.ts'), helper);
+  await rm(entry);
+  expectError(run('--help'), 1, reinstallError);
+  await copyFile(join(project, 'src', 'cli.ts'), entry);
+  const bun = join(bin, 'bun');
+  const runtimeError = 'Genu requires Bun 1.4.4 on PATH. Install that version, then try again.';
+  await rm(bun);
+  expectError(run('--help'), 1, runtimeError);
+  await writeFile(bun, '#!/bin/sh\nprintf "1.4.3\\n"\nprintf "GATE_DUMMY_SECRET\\n" >&2\n', { mode: 0o755 });
+  expectError(run('--help'), 1, runtimeError);
+
+  assert.deepEqual((await readdir(join(home, '.local'))).sort(), ['bin', 'share']);
+  assert.deepEqual((await readdir(install)).sort(), ['README.md', 'src']);
+  assert.deepEqual((await readdir(workspace)).sort(), ['.env', 'bunfig.toml', 'caller-preload.mjs', 'launch.json', 'probe.mjs']);
+});
+
+// Only the Bun PTY fixture needs this part of the runtime API.
+const { Bun } = globalThis as typeof globalThis & { Bun: {
+  stringWidth(text: string): number;
+  spawn(command: string[], options: {
+    cwd: string; env: NodeJS.ProcessEnv;
+    terminal: { cols: number; rows: number; data(terminal: unknown, data: Uint8Array): void };
+  }): { exited: Promise<number>; kill(signal: NodeJS.Signals): void; terminal: { write(data: string): void; close(): void } };
+} };
+
+async function installedFixture(t: TestContext) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'genu installed ')));
+  const home = join(directory, 'home');
+  const project = fileURLToPath(new URL('..', import.meta.url));
+  const install = join(home, '.local/share/genu');
+  const bin = join(home, '.local/bin');
+  const catalog = join(home, '.config/genu/models.json');
+  const root = join(home, '.local/state/genu/workspaces');
+  const hosts: { child: ReturnType<typeof spawn>; closed: Promise<unknown> }[] = [];
+  t.after(async () => {
+    for (const { child } of hosts) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.all(hosts.map(host => host.closed));
+    await rm(directory, { recursive: true, force: true });
+  });
+  for (const path of [install, bin, dirname(catalog)]) await mkdir(path, { recursive: true });
+  await cp(join(project, 'src'), join(install, 'src'), { recursive: true });
+  for (const name of ['package.json', 'bun.lock', 'README.md', 'models.example.json']) await copyFile(join(project, name), join(install, name));
+  await copyFile(join(project, 'bin/genu'), join(bin, 'genu'));
+  await symlink(process.execPath, join(bin, 'bun'));
+  // Keep the automated suite offline. The guide's frozen install is checked separately.
+  await symlink(join(project, 'node_modules'), join(install, 'node_modules'));
+  const stateDir = (folder: string) => join(root, createHash('sha256').update(folder).digest('hex'));
+  const legacy = join(directory, 'legacy');
+  function launch(cwd: string, overrides: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    const child = spawn('/bin/sh', ['-c', 'exec genu "$@"', 'sh', ...args], { cwd,
+      env: { HOME: home, PATH: bin, NO_COLOR: '1', CHAT_DATA_DIR: legacy, ...overrides } });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const closed = once(child, 'close');
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    void closed.then(() => clearTimeout(timer), () => clearTimeout(timer));
+    hosts.push({ child, closed });
+    return { child, closed, get stdout() { return stdout; }, get stderr() { return stderr; },
+      send(line: string) { child.stdin.write(`${line}\n`); },
+      async see(text: string, from = 0) {
+        await until(() => stdout.slice(from).includes(text) || child.exitCode !== null || child.signalCode !== null);
+        assert.ok(stdout.slice(from).includes(text), `Expected ${JSON.stringify(text)}. stdout: ${stdout}\nstderr: ${stderr}`);
+      },
+      async quit() { child.stdin.end('/quit\n'); assert.deepEqual(await closed, [0, null], stderr); },
+    };
+  }
+  function picker(cwd: string, overrides: NodeJS.ProcessEnv = {}, redirect = '', size = { cols: 160, rows: 24 }, ...args: string[]) {
+    const decoder = new TextDecoder();
+    let output = '', done = false;
+    const child = Bun.spawn(['/bin/sh', '-c', `exec genu --resume "$@" ${redirect}`, 'sh', ...args], { cwd,
+      env: { HOME: home, PATH: bin, NO_COLOR: '1', ...overrides },
+      terminal: { ...size, data(_terminal, data) { output += decoder.decode(data, { stream: true }); } } });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
+    void child.exited.then(() => { done = true; clearTimeout(timer); });
+    t.after(async () => {
+      if (!done) child.kill('SIGKILL');
+      await child.exited;
+      child.terminal.close();
+    });
+    const read = () => output.replaceAll('\r\n', '\n');
+    return { exited: child.exited, signal(signal: NodeJS.Signals) { child.kill(signal); },
+      send(keys: string) { child.terminal.write(keys); }, get output() { return read(); },
+      async see(text: string, from = 0) {
+        const message = () => `Expected ${JSON.stringify(text)}. PTY: ${read()}`;
+        try { await until(() => read().slice(from).includes(text) || done, 2000); }
+        catch (cause) { throw new Error(message(), { cause }); }
+        assert.ok(read().slice(from).includes(text), message());
+      },
+    };
+  }
+  return { directory, catalog, root, stateDir, launch, legacy, picker };
+}
+
+test('installed chat isolates live workspaces and recovers the saved Atlas input after SIGKILL',
+  { skip: process.platform === 'win32', timeout: 24000 }, async t => {
+    const installed = await installedFixture(t);
+    const atlas = join(installed.directory, 'Atlas'), cedar = join(installed.directory, 'Cedar\u202e');
+    const alias = join(installed.directory, 'Atlas alias');
+    for (const folder of [atlas, cedar]) {
+      await mkdir(folder);
+      await writeFile(join(folder, '.env'), 'GENU_MODELS_FILE=not-the-shared-catalog.json\n');
+    }
+    await symlink(atlas, alias);
+    const requests: { model: string; prompt: string; body: string }[] = [];
+    const interrupted = 'Atlas interrupted input';
+    let modelError: unknown;
+    const server = createServer(async (request, response) => {
+      try {
+        assert.equal(request.url, '/v1/chat/completions');
+        let text = '';
+        for await (const chunk of request) text += chunk;
+        const body = JSON.parse(text) as { model: string; messages: { role: string; content: string }[] };
+        const prompt = body.messages.findLast(message => message.role === 'user')!.content;
+        assert.equal(typeof prompt, 'string');
+        requests.push({ model: body.model, prompt, body: text });
+        const event = (delta: object, finish_reason: string | null) => `data: ${JSON.stringify({ id: 'test-owned',
+          object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (prompt === interrupted && requests.filter(item => item.prompt === interrupted).length === 1) {
+          response.write(event({ role: 'assistant', content: 'Transient generation text' }, null));
+          return;
+        }
+        response.end(event({ role: 'assistant', content: `Reply to ${prompt}` }, null) + event({}, 'stop') + 'data: [DONE]\n\n');
+      } catch (error) { modelError ??= error; response.writeHead(500); response.end(); }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const catalog = hostCatalog(`http://127.0.0.1:${address.port}/v1`);
+    await writeFile(installed.catalog, JSON.stringify(catalog));
+    const a = installed.launch(alias), c = installed.launch(cedar);
+    await Promise.all([a.see('you> '), c.see('you> ')]);
+    for (const [host, folder] of [[a, atlas], [c, join(installed.directory, 'Cedar\\u{202e}')]] as const) {
+      assert.ok(host.stdout.includes(`Workspace: ${folder}\nModel: local/model-a\nType /help for chat commands.\nyou> `), host.stdout);
+      assert.match(host.stdout, /conversation> 1: Untitled \(current\)/);
+    }
+    assert.ok(!c.stdout.includes('\u202e'));
+    a.send('/help');
+    await a.see('/quit                 Close this chat window.');
+    a.send('/help extra');
+    await a.see('Type /help for details.');
+    assert.equal(requests.length, 0);
+    for (const same of [atlas, alias]) {
+      const duplicate = installed.launch(same);
+      assert.deepEqual(await duplicate.closed, [1, null], duplicate.stderr);
+      assert.equal(duplicate.stdout, '');
+      assert.equal(duplicate.stderr, 'This workspace has a chat open in another terminal. Use that window, or type /quit there and try again.\n');
+    }
+    a.send('Atlas first input');
+    c.send('Cedar first input');
+    await Promise.all([a.see('agent> Reply to Atlas first input'), c.see('agent> Reply to Cedar first input')]);
+    const atlasList = `Workspace: ${atlas}\nID   Title\n1    Untitled\n`;
+    const cedarList = `Workspace: ${installed.directory}/Cedar\\u{202e}\nID   Title\n1    Untitled\n`;
+    async function list(folder: string, output: string, ...args: string[]) {
+      const reader = installed.launch(folder, { GENU_MODELS_FILE: 'missing-catalog.json' }, 'chats', ...args);
+      assert.deepEqual(await reader.closed, [0, null], reader.stderr);
+      assert.equal(reader.stderr, '');
+      assert.equal(reader.stdout, output);
+    }
+    await list(alias, atlasList);
+    await list(cedar, cedarList);
+    await list(cedar, `${atlasList}\n${cedarList}`, '--all');
+    await list(cedar, `${atlasList}    Reply: Reply to Atlas first input\n\n${cedarList}    Reply: Reply to Cedar first input\n`,
+      '--all', 'rEpLy TO');
+    assert.equal(requests.length, 2);
+    const busy = installed.picker(cedar);
+    await busy.see('Current workspace');
+    busy.send('\t');
+    await busy.see('All workspaces');
+    busy.send('\x1b[A\r');
+    await busy.see('This workspace has a chat open in another terminal.');
+    assert.equal(await busy.exited, 1);
+    assert.ok(!busy.output.includes('you> '));
+    assert.equal(requests.length, 2);
+    a.send(interrupted);
+    await a.see('Transient generation text');
+    const noMatch = 'No matching chats in this workspace. Try genu chats --all with the same text.\n';
+    await list(atlas, noMatch, 'Transient generation text');
+    a.child.kill('SIGKILL');
+    assert.deepEqual(await a.closed, [null, 'SIGKILL']);
+    const atlasFile = join(installed.stateDir(atlas), 'state.sqlite');
+    assert.ok(existsSync(`${atlasFile}.owner.sqlite`));
+    const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+    async function atlasReceipts() {
+      const storage = await openNodeSqliteStorage(atlasFile);
+      try { return (await storage.scanSubmissions({ conversationId: rootId }, 10, undefined, ctx)).items; }
+      finally { await storage.close(ctx); }
+    }
+    await list(atlas, `${atlasList}    Reply: Reply to Atlas first input\n`, 'Reply to Atlas first');
+    await list(atlas, `${atlasList}    Prompt: Atlas interrupted input\n`, 'interrupted input');
+    const admitted = await atlasReceipts();
+    const unfinished = admitted.find(receipt => receipt.status === 'placed');
+    assert.equal(admitted.length, 2);
+    assert.ok(unfinished && unfinished.type === 'input' && unfinished.entry && unfinished.requestId);
+    c.send('Cedar still active');
+    await c.see('agent> Reply to Cedar still active');
+    assert.equal(requests.filter(item => item.prompt === interrupted).length, 1);
+    assert.ok(requests.filter(item => item.prompt.startsWith('Cedar')).every(item => !item.body.includes('Atlas')));
+
+    catalog.default.modelId = 'model-b';
+    await writeFile(installed.catalog, JSON.stringify(catalog));
+    const resume = installed.launch(atlas);
+    await resume.see('agent> Reply to Atlas interrupted input'); // No stdin input before recovery.
+    await resume.see('you> ');
+    assert.ok(resume.stdout.includes(`Workspace: ${atlas}\nModel: local/model-a\n`));
+    assert.deepEqual(requests.filter(item => item.prompt === interrupted).map(item => item.model), ['model-a', 'model-a']);
+    resume.send('/new Fresh selection');
+    await resume.see(`Workspace: ${atlas}\nModel: local/model-b\n`);
+    await resume.quit();
+    await c.quit();
+    assert.equal(modelError, undefined);
+    const settled = await atlasReceipts();
+    assert.equal(settled.length, 2);
+    assert.ok(settled.some(receipt => receipt.id === unfinished.id && receipt.status === 'done' &&
+      receipt.type === 'input' && receipt.requestId === unfinished.requestId && receipt.entry === unfinished.entry));
+    assert.ok(existsSync(join(installed.stateDir(cedar), 'state.sqlite')));
+    assert.equal(existsSync(installed.legacy), false);
+
+    await writeFile(join(atlas, 'alternate.json'), JSON.stringify({ ...catalog, default: { provider: 'local', modelId: 'model-a' },
+      models: catalog.models.filter(model => model.id === 'model-a') }));
+    const refused = installed.launch(atlas, { GENU_MODELS_FILE: './alternate.json' });
+    assert.deepEqual(await refused.closed, [1, null], refused.stderr);
+    assert.equal(refused.stdout, '');
+    assert.equal(refused.stderr, 'The saved model is not configured. Keep its provider and model IDs. Run genu --help for model setup.\n');
+    const selected = installed.launch(atlas);
+    await selected.see('you> ');
+    const selectedId = /conversation> (\d+): Fresh selection \(current\)/.exec(selected.stdout)?.[1];
+    assert.ok(selectedId);
+    assert.ok(selected.stdout.includes(`Workspace: ${atlas}\nModel: local/model-b\n`));
+    await selected.quit();
+    const files = [atlasFile, join(installed.stateDir(cedar), 'state.sqlite')];
+    function savedRecords() {
+      return files.map(file => {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec('PRAGMA query_only = ON');
+          return ['durable_metadata', 'record_ids', 'conversations', 'documents', 'document_revisions', 'entries', 'submissions', 'tasks']
+            .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+        } finally { db.close(); }
+      });
+    }
+    const before = savedRecords();
+    for (const file of files) await rm(`${file}.owner.sqlite`);
+    await list(cedar, cedarList);
+    await list(cedar, `${atlasList.replace('1    Untitled', `${selectedId}    Fresh selection\n1    Untitled`)}\n${cedarList}`, '--all');
+    await list(cedar, `${atlasList}    Reply: Reply to Atlas first input\n\n${cedarList}    Reply: Reply to Cedar first input\n`,
+      '--all', 'first input');
+    assert.deepEqual(savedRecords(), before);
+    for (const file of files) assert.equal(existsSync(`${file}.owner.sqlite`), false);
+    assert.equal(requests.length, 5);
+
+    const liveCedar = installed.launch(cedar);
+    await liveCedar.see('you> ');
+    const picker = installed.picker(cedar);
+    await picker.see(`› Untitled  ${installed.directory}/Cedar\\u{202e}`);
+    assert.ok(!picker.output.includes(atlas) && !picker.output.includes('\u202e'));
+    assert.equal(existsSync(`${atlasFile}.owner.sqlite`), false);
+    picker.send('\t');
+    await picker.see('All workspaces');
+    await picker.see(`  Untitled  ${atlas}`);
+    await picker.see(`› Untitled  ${installed.directory}/Cedar\\u{202e}`);
+    const lateStore = join(installed.root, 'f'.repeat(64));
+    await mkdir(lateStore);
+    await writeFile(join(lateStore, 'state.sqlite'), 'A later Tab or filter must not open this store.');
+    let from = picker.output.length;
+    picker.send('\t');
+    await picker.see('Current workspace', from);
+    assert.ok(!picker.output.slice(from).includes(atlas));
+    from = picker.output.length;
+    picker.send('\tFRESH');
+    await picker.see(`Filter: FRESH\n› Fresh selection  ${atlas}\n`, from);
+    from = picker.output.length;
+    picker.send('\x7f'.repeat(5) + 'ATLAS.\r');
+    await picker.see('No matching chats.', from);
+    assert.equal(existsSync(`${atlasFile}.owner.sqlite`), false);
+    from = picker.output.length;
+    picker.send('\x7f');
+    await picker.see(`› Fresh selection  ${atlas}`, from);
+    from = picker.output.length;
+    picker.send('\x1b[B');
+    await picker.see(`› Untitled  ${atlas}`, from);
+    await rm(lateStore, { recursive: true });
+    picker.send('\rdiscarded picker keys\r');
+    const location = `Workspace: ${atlas}\nShell folder: ${installed.directory}/Cedar\\u{202e}\nModel: local/`;
+    await picker.see(`${location}model-a\n`);
+    await picker.see(' you>');
+    from = picker.output.length;
+    picker.send('Atlas first line after picker\r');
+    liveCedar.send('Cedar independent after picker');
+    await Promise.all([picker.see('agent> Reply to Atlas first line after picker'), liveCedar.see('agent> Reply to Cedar independent after picker')]);
+    assert.deepEqual(requests.slice(5).map(({ model, prompt }) => [model, prompt]).sort(), [
+      ['model-a', 'Atlas first line after picker'], ['model-a', 'Cedar independent after picker'],
+    ]);
+    await picker.see(' you>', from);
+    from = picker.output.length;
+    picker.send('/new Picked note\r');
+    await picker.see('Picked note (current)', from);
+    await picker.see(`${location}model-b\n`, from);
+    await picker.see(' you>', from);
+    picker.send('/quit\r');
+    assert.equal(await picker.exited, 0);
+    await liveCedar.quit();
+    const reopened = installed.launch(atlas);
+    await reopened.see('Picked note (current)');
+    await reopened.quit();
+
+    const seeded = installed.picker(cedar, {}, '', { cols: 24, rows: 8 }, 'Reply to Atlas first');
+    await seeded.see('No matching chats.');
+    seeded.send('\t');
+    await seeded.see('Reply: Reply to Atlas');
+    const bounded = seeded.output.split('\x1b[H\x1b[2J').at(-1)!.split('\n');
+    assert.ok(bounded.length <= 8 && bounded.every(line => Bun.stringWidth(line) < 24), JSON.stringify(bounded));
+    await mkdir(lateStore);
+    await writeFile(join(lateStore, 'state.sqlite'), 'A filter or later Tab must not reopen this scope.');
+    from = seeded.output.length;
+    seeded.send('not-here\r');
+    await seeded.see('No matching chats.', from);
+    from = seeded.output.length;
+    seeded.send('\x7f'.repeat(8));
+    await seeded.see('Reply: Reply to Atlas', from);
+    from = seeded.output.length;
+    seeded.send('\t');
+    await seeded.see('Scope: local', from);
+    from = seeded.output.length;
+    seeded.send('\t');
+    await seeded.see('Reply: Reply to Atlas', from);
+    await rm(lateStore, { recursive: true });
+    seeded.send('\r');
+    await seeded.see(`${location}model-a\n`);
+    await seeded.see(' you>');
+    seeded.send('/quit\r');
+    assert.equal(await seeded.exited, 0);
+  });
+
+test('installed list uses only supported visible native chats, without creating missing stores',
+  { skip: process.platform === 'win32', timeout: 12000 }, async t => {
+    const installed = await installedFixture(t);
+    const folder = join(installed.directory, 'Atlas');
+    const other = join(installed.directory, 'Elsewhere');
+    await mkdir(folder);
+    await mkdir(other);
+    async function list(cwd: string, status: number, stdout: string, stderr: string, ...args: string[]) {
+      const reader = installed.launch(cwd, { GENU_MODELS_FILE: 'missing-catalog.json' }, 'chats', ...args);
+      assert.deepEqual(await reader.closed, [status, null], reader.stderr || reader.stdout);
+      assert.equal(reader.stdout, stdout);
+      assert.equal(reader.stderr, stderr);
+    }
+    const emptyLocal = 'No saved chats in this workspace. Run genu to start one, or genu chats --all to list every workspace.\n';
+    const emptyAll = 'No saved chats. Run genu in a workspace to start one.\n';
+    await list(folder, 0, emptyLocal, '');
+    await list(other, 0, emptyAll, '', '--all');
+    await list(folder, 0, 'No matching chats in this workspace. Try genu chats --all with the same text.\n', '', '--', '-none');
+    await list(other, 0, 'No matching chats. Try different text or run genu chats --all.\n', '', '--all', '--', '-none');
+    assert.equal(existsSync(installed.root), false);
+
+    const directory = installed.stateDir(folder);
+    const file = join(directory, 'state.sqlite');
+    const absent = installed.stateDir(other);
+    await mkdir(directory, { recursive: true });
+    await mkdir(absent);
+    await writeFile(join(installed.root, 'not-a-managed-store'), 'ignore this file');
+    await list(other, 0, emptyLocal, '');
+    await list(other, 0, emptyAll, '', '--all');
+    assert.deepEqual(await readdir(absent), []);
+    assert.deepEqual(await readdir(directory), []);
+
+    const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+    const storage = await openNodeSqliteStorage(file);
+    const longTitle = '🪴'.repeat(251);
+    try {
+      const deleted = await storage.mintId<ConversationId>();
+      const owned = await storage.mintId<ConversationId>();
+      const owner = await storage.mintId<TaskId>();
+      const metadata = await storage.mintId<DocumentId>();
+      const agent = await storage.mintId<DocumentId>();
+      await storage.commit([
+        { type: 'conversation', value: { id: rootId } },
+        { type: 'conversation', value: { id: deleted } },
+        { type: 'conversation', value: { id: owned, owner: { taskId: owner, conversationId: rootId } } },
+        { type: 'document.create', record: { id: metadata, kind: 'genu.conversations', scope: { kind: 'session' } },
+          content: { version: 1, kind: 'base', value: { selectedId: rootId, items: {
+            [deleted]: { title: 'Deleted chat', deleted: true }, [owned]: { title: 'Owned chat', deleted: false },
+          } } } },
+        { type: 'document.create', record: { id: agent, kind: 'pi.agent', scope: { kind: 'conversation', conversationId: rootId },
+          history: 'rewindable', fork: 'asOf' }, content: { version: 1, kind: 'base', value: { cwd: other } } },
+      ], ctx);
+      await storage.commit([
+        { type: 'document.change', id: metadata, content: { version: 1, kind: 'delta', ops: [['s', ['items', '1'], { title: longTitle, deleted: false }]] } },
+        { type: 'document.change', id: agent, content: { version: 1, kind: 'base', value: { cwd: folder } } },
+      ], ctx);
+    } finally { await storage.close(ctx); }
+    const output = `Workspace: ${folder}\nID   Title\n1    ${'🪴'.repeat(239)}…\n`;
+    await list(folder, 0, output, '');
+    await rm(folder, { recursive: true });
+    await list(other, 0, output, '', '--all'); // A missing saved folder is still listed.
+    assert.deepEqual(await readdir(absent), []);
+    assert.equal(existsSync(`${file}.owner.sqlite`), false);
+
+    const badDir = join(installed.root, 'f'.repeat(64));
+    await mkdir(badDir);
+    const badFile = join(badDir, 'state.sqlite');
+    const unsupported = 'Genu does not recognize a chat store layout or saved record. Use the Genu version that saved it. No chats were changed.\n';
+    const allHint = 'To search one workspace, run genu chats there.\n';
+    const current = new DatabaseSync(file);
+    try {
+      const snapshot = current.prepare('SELECT * FROM documents ORDER BY id');
+      const original = current.prepare('SELECT record FROM documents WHERE kind = ?');
+      const change = current.prepare('UPDATE documents SET record = json_set(record, ?, json(?)) WHERE kind = ?');
+      const restore = current.prepare('UPDATE documents SET record = ? WHERE kind = ?');
+      for (const [kind, field, value] of [
+        ['pi.agent', '$.retiredAt', '1'],
+        ['genu.conversations', '$.scope', '{"kind":"conversation","conversationId":1}'],
+      ]) {
+        const address = JSON.stringify(kind);
+        const record = original.get(address)?.record;
+        assert.ok(typeof record === 'string');
+        change.run(field, value, address); // Leave the indexed address and lifecycle untouched.
+        const before = snapshot.all();
+        await list(other, 1, '', unsupported + allHint, '--all');
+        assert.deepEqual(snapshot.all(), before);
+        restore.run(record, address);
+      }
+    } finally { current.close(); }
+    await writeFile(badFile, 'This is not SQLite.');
+    await list(other, 1, '', unsupported + allHint, '--all');
+    await rm(badFile);
+    await (await openNodeSqliteStorage(badFile)).close(ctx);
+    const bad = new DatabaseSync(badFile);
+    try {
+      bad.exec('UPDATE durable_schema SET version = 2');
+      await list(other, 1, '', unsupported + allHint, '--all');
+      bad.exec('UPDATE durable_schema SET version = 1; DROP TABLE document_revisions; ' +
+        'CREATE VIEW document_revisions AS SELECT 1 AS document_id, 1 AS seq, 1 AS version, \'base\' AS kind, \'{}\' AS content');
+      await list(other, 1, '', unsupported + allHint, '--all');
+    } finally { bad.close(); }
+    await rm(badDir, { recursive: true });
+    const misplaced = join(absent, 'state.sqlite');
+    await copyFile(file, misplaced);
+    await list(other, 1, '', unsupported);
+    await list(other, 1, '', unsupported + allHint, '--all');
+  });
+
+test('installed search finds receipt-linked text outside current context and excludes other saved text',
+  { skip: process.platform === 'win32', timeout: 12000 }, async t => {
+    const installed = await installedFixture(t);
+    const atlas = join(installed.directory, 'Atlas'), cedar = join(installed.directory, 'Cedar');
+    const fileFor = (folder: string) => join(installed.stateDir(folder), 'state.sqlite');
+    for (const folder of [atlas, cedar]) {
+      await mkdir(folder);
+      await mkdir(installed.stateDir(folder), { recursive: true });
+    }
+    const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+    const cut = defineTool({ name: 'fixture_cut', description: 'Cut the active context', parameters: Type.Object({}),
+      execute: async () => ({ output: [{ type: 'text', text: 'TOOL_RESULT_ONLY' }], control: { handoff: 'HANDOFF_ONLY' } }) });
+    const reply = `${'🪴'.repeat(220)}\n\t -[Märker].+\u001b\u202e\u2028 ${'葉'.repeat(220)}`;
+    const releaseLater = Promise.withResolvers<void>();
+    const native = fixture({ extensions: [defineExtension({ name: 'cut', tools: [cut] })], reply: (_request, n) => n === 1 ? [{
+      thinking: 'THINKING_ONLY', text: reply,
+      calls: [{ id: 'cut', name: 'fixture_cut', arguments: { marker: 'TOOL_ARGUMENT_ONLY' } }],
+    }] : n === 2 ? [{ text: 'Märker in a newer receipt', gate: releaseLater.promise }] : n === 3 ? [{ text: 'Shared later answer' }] :
+      n === 4 ? [{ text: 'FAILED_PARTIAL_ONLY', error: 'Fixture failure' }] : [{ text: 'DELETED_OR_OWNED_REPLY' }] });
+    const file = fileFor(cedar);
+    const harness = await Harness.open(await openNodeSqliteStorage(file), native, ctx);
+    let answer: EntryId, receipt: SubmissionId, prompt: EntryId, passiveEntry: EntryId, forkId: ConversationId;
+    try {
+      const agent = { ...native.agent, cwd: cedar };
+      const root = await harness.root(ctx, { agent });
+      const passive = await root.submit({ type: 'write', entry: { kind: 'pi.user',
+        model: [{ role: 'user', content: 'PASSIVE_ONLY', timestamp: Date.now() }] } }, ctx);
+      const passiveResult = await passive.wait(ctx);
+      assert.ok(passiveResult.status === 'done' && passiveResult.type === 'write');
+      passiveEntry = passiveResult.entry;
+      const first = await root.submit({ type: 'input', content: 'Old prompt [a.b]', requestId: 'old-prompt' }, ctx);
+      const settled = await first.wait(ctx);
+      assert.ok(settled.status === 'done' && settled.type === 'input');
+      ({ id: receipt, answer, entry: prompt } = settled);
+      const active = await root.context(ctx);
+      assert.ok(active.entries.some(entry => entry.kind === 'pi.reset'));
+      assert.ok(active.entries.every(entry => entry.id !== prompt && entry.id !== answer));
+      const fork = await root.fork(answer, { ownership: { kind: 'ownerless' } }, ctx);
+      forkId = fork.id;
+      assert.ok((await fork.context(ctx)).entries.some(entry => entry.id === answer));
+      const later = await root.submit({ type: 'input', content: 'Newer prompt Märker', requestId: 'new-prompt' }, ctx);
+      const steer = await root.submit({ type: 'input', content: 'Steer the later turn', whenBusy: 'steer' }, ctx);
+      const follow = await root.submit({ type: 'input', content: 'Follow up the later turn' }, ctx);
+      releaseLater.resolve();
+      const [laterResult, a, b] = await Promise.all([later.wait(ctx), steer.wait(ctx), follow.wait(ctx)]);
+      assert.ok(laterResult.status === 'done' && laterResult.type === 'input');
+      assert.ok(a.status === 'done' && a.type === 'input' && b.status === 'done' && b.type === 'input' && a.answer === b.answer);
+      const summary = await root.submit({ type: 'write', entry: { kind: 'pi.compaction', head: laterResult.entry,
+        model: [{ role: 'user', content: 'SUMMARY_ONLY', timestamp: Date.now() }] } }, ctx);
+      assert.equal((await summary.wait(ctx)).status, 'done');
+      const unanswered = await root.submit({ type: 'input', content: 'An unanswered prompt' }, ctx);
+      assert.equal((await unanswered.wait(ctx)).status, 'unanswered');
+      const deleted = await harness.createConversation({ ownership: { kind: 'ownerless' }, agent }, ctx);
+      const deletedInput = await deleted.submit({ type: 'input', content: 'DELETED_ONLY' }, ctx);
+      assert.equal((await deletedInput.wait(ctx)).status, 'done');
+      const metadata = defineDoc<{ selectedId: number; items: Record<string, { title: string; deleted: boolean }> }>({
+        kind: 'genu.conversations', scope: 'session', version: 1, initial: () => ({ selectedId: rootId, items: {} }),
+      });
+      await harness.commit(async tx => { Object.assign((await tx.doc(metadata)).items, {
+        [rootId]: { title: 'Märker [a.b] notes', deleted: false }, [deleted.id]: { title: 'Deleted', deleted: true },
+      }); }, ctx);
+      // Native storage below adds owned and queued rows without scheduling the fixture task.
+    } finally { releaseLater.resolve(); await harness.close(ctx); }
+    const storage = await openNodeSqliteStorage(file);
+    try {
+      const owned = await storage.mintId<ConversationId>(), owner = await storage.mintId<TaskId>();
+      const entry = await storage.mintId<EntryId>(), ownedReceipt = await storage.mintId<SubmissionId>();
+      const queued = await storage.mintId<SubmissionId>();
+      await storage.commit([
+        { type: 'conversation', value: { id: owned, owner: { taskId: owner, conversationId: rootId } } },
+        { type: 'entry', value: { id: entry, conversationId: owned, kind: 'pi.user',
+          model: [{ role: 'user', content: 'OWNED_ONLY', timestamp: 1 }] } },
+        { type: 'submission', value: { id: ownedReceipt, conversationId: owned, type: 'input', status: 'placed', entry } },
+        { type: 'submission', value: { id: queued, conversationId: rootId, type: 'input', status: 'queued', requestId: 'QUEUED_ONLY' } },
+      ], ctx);
+    } finally { await storage.close(ctx); }
+    const good = await Harness.open(await openNodeSqliteStorage(fileFor(atlas)), native, ctx);
+    try { await good.root(ctx, { agent: { ...native.agent, cwd: atlas } }); }
+    finally { await good.close(ctx); }
+
+    const noMatch = 'No matching chats in this workspace. Try genu chats --all with the same text.\n';
+    const unsupported = 'Genu does not recognize a chat store layout or saved record. Use the Genu version that saved it. No chats were changed.\n';
+    const title = `Workspace: ${cedar}\nID   Title\n1    Märker [a.b] notes\n`;
+    async function list(args: string[], status = 0, stderr = '') {
+      const reader = installed.launch(cedar, { GENU_MODELS_FILE: 'missing-catalog.json' }, 'chats', ...args);
+      assert.deepEqual(await reader.closed, [status, null], reader.stderr || reader.stdout);
+      assert.equal(reader.stderr, stderr);
+      return reader.stdout;
+    }
+    assert.equal(await list(['[A.B]']), `${title}    Prompt: Old prompt [a.b]\n`);
+    assert.equal(await list([' A.B ']), noMatch);
+    assert.equal(await list(['MÄRKER']), `${title}    Reply: Märker in a newer receipt\n`);
+    assert.equal(await list([' MÄRKER ']), noMatch, 'outer spaces are literal');
+    assert.equal(await list(['nOtEs']), title);
+    assert.equal(await list(['unanswered prompt']), `${title}    Prompt: An unanswered prompt\n`);
+    assert.equal(await list(['Shared later answer']), `${title}    Reply: Shared later answer\n`);
+    assert.equal(await list(['marker']), noMatch, 'accents are not normalized');
+    const output = await list(['--', '-[märker].+']);
+    assert.ok(output.startsWith(`${title}    Reply: …`) && output.endsWith('…\n'), output);
+    assert.match(output, /-\[Märker\]\.\+\\u\{1b\}\\u\{202e\}\\u\{2028\} 葉/);
+    assert.ok(Array.from(output.split('    Reply: ')[1].trimEnd()).length <= 160);
+    assert.ok(!output.includes('\x1b') && !output.includes('\u202e') && !output.includes('\t'));
+    assert.equal(await list(['-bad'], 2, 'Invalid command. Run genu --help.\n'), '');
+    for (const hidden of ['THINKING_ONLY', 'TOOL_RESULT_ONLY', 'TOOL_ARGUMENT_ONLY', 'HANDOFF_ONLY', 'PASSIVE_ONLY',
+      'SUMMARY_ONLY', 'FAILED_PARTIAL_ONLY', 'DELETED_ONLY', 'DELETED_OR_OWNED_REPLY', 'OWNED_ONLY', 'QUEUED_ONLY']) {
+      assert.equal(await list([hidden]), noMatch, hidden);
+    }
+    const metadataList = `Workspace: ${cedar}\nID   Title\n${forkId}    Untitled\n1    Märker [a.b] notes\n`;
+    assert.equal(await list(['cEdAr']), metadataList);
+    const picker = installed.picker(cedar, { GENU_MODELS_FILE: 'missing-catalog.json' }, '', { cols: 24, rows: 8 }, '--', '-[märker].+');
+    await picker.see('Search: -[märker].+');
+    await picker.see('Reply: ');
+    const frame = picker.output.split('\x1b[H\x1b[2J').at(-1)!.split('\n');
+    const excerptRow = frame.find(line => line.trimStart().startsWith('Reply: '));
+    assert.ok(excerptRow && excerptRow.includes('-[Märker].+'), `Late match must be visible: ${JSON.stringify(frame)}`);
+    assert.ok(!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(excerptRow));
+    assert.ok(frame.length <= 8 && frame.every(line => Bun.stringWidth(line) < 24), JSON.stringify(frame));
+    assert.equal(existsSync(`${file}.owner.sqlite`), false);
+    picker.send('\x03');
+    await picker.see('No chat opened.');
+    assert.equal(await picker.exited, 0);
+    assert.equal(existsSync(`${file}.owner.sqlite`), false);
+
+    const db = new DatabaseSync(file);
+    try {
+      const allError = unsupported + 'To search one workspace, run genu chats there.\n';
+      for (const [table, id, field, value] of [
+        ['submissions', receipt, '$.status', '"placed"'], ['submissions', receipt, '$.requestId', '"changed"'],
+        ['submissions', receipt, '$.answer', '999999'], ['entries', prompt, '$.id', '999999'],
+        ['submissions', receipt, '$.entry', String(passiveEntry)],
+        ['entries', answer, '$.byTaskId', '0'], ['entries', answer, '$.byTaskId', String(answer)],
+        ['entries', answer, '$.byTaskId', String(answer + 1)], ['entries', answer, '$.model[0].stopReason', '"aborted"'],
+      ] as const) {
+        const row = db.prepare(`SELECT record FROM ${table} WHERE id = ?`).get(id);
+        assert.ok(typeof row?.record === 'string');
+        db.prepare(`UPDATE ${table} SET record = json_set(record, ?, json(?)) WHERE id = ?`).run(field, value, id);
+        assert.equal(await list([]), metadataList, 'metadata listing must not read a message or receipt');
+        assert.equal(await list(['--all', 'Untitled'], 1, allError), '', 'a good group must not print before failure');
+        db.prepare(`UPDATE ${table} SET record = ? WHERE id = ?`).run(row.record, id);
+      }
+      db.prepare('UPDATE entries SET conversation_id = ?, record = json_set(record, \'$.conversationId\', ?) WHERE id = ?')
+        .run(forkId, forkId, answer);
+      assert.equal(await list(['--all', 'Untitled'], 1, allError), '', 'both IDs agree but the answer belongs to another chat');
+      db.exec('DROP TABLE entries; CREATE VIEW entries AS SELECT 1 AS id, 1 AS conversation_id, NULL AS head, \'{}\' AS record');
+      assert.equal(await list([]), metadataList);
+      assert.equal(await list(['--all', 'Untitled'], 1, allError), '', 'a similar-looking view is not a native table');
+      db.exec(`DROP VIEW entries; CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL,
+        head INTEGER, commit_seq INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
+        DROP TABLE submissions; CREATE TABLE submissions (id INTEGER PRIMARY KEY, conversation_id INTEGER,
+        request_id TEXT, status TEXT NOT NULL, record TEXT NOT NULL) STRICT`);
+      assert.equal(await list(['--all', 'Untitled'], 1, allError), '', 'a nullable search scope is not the native table');
+    } finally { db.close(); }
+  });
+
+test('installed picker cancellation and missing terminals open no chat resources',
+  { skip: process.platform === 'win32', timeout: 15000 }, async t => {
+    const installed = await installedFixture(t);
+    const folder = join(installed.directory, 'Workspace');
+    await mkdir(folder);
+    await writeFile(join(folder, 'observe.mjs'), `
+const events = [[process.stdin, ['data', 'keypress', 'end', 'close', 'error']], [process.stdout, ['error']],
+  [process, ['SIGINT', 'SIGTERM', 'SIGHUP']]];
+const listeners = () => events.flatMap(([stream, names]) => names.flatMap(name => stream.listeners(name)));
+const baseline = listeners();
+const raw = Boolean(process.stdin.isRaw);
+const setRawMode = process.stdin.setRawMode;
+process.stdin.setRawMode = function (enabled) {
+  const result = setRawMode.call(this, enabled);
+  if (enabled === raw) {
+    const after = listeners();
+    const clean = after.length === baseline.length && after.every((listener, i) => listener === baseline[i]);
+    process.stdout.write('Picker terminal restored: ' + (Boolean(this.isRaw) === raw && clean) + '\\n');
+  }
+  return result;
+};
+`);
+    for (const cancel of ['\x1b', '\x03', '\x04', 'SIGTERM'] as const) {
+      const picker = installed.picker(folder, { BUN_OPTIONS: '--preload=./observe.mjs' });
+      await picker.see('No matching chats.');
+      picker.send('\r');
+      if (cancel === 'SIGTERM') picker.signal(cancel);
+      else picker.send(cancel);
+      await picker.see('No chat opened.');
+      await picker.see('Picker terminal restored: true');
+      assert.equal(await picker.exited, 0);
+      assert.equal(existsSync(installed.root), false);
+    }
+    const directory = installed.stateDir(folder);
+    await mkdir(directory, { recursive: true });
+    const file = join(directory, 'state.sqlite');
+    await writeFile(file, 'unreadable test store');
+    await copyFile(join(folder, 'observe.mjs'), join(installed.directory, 'observe.mjs'));
+    const unreadable = installed.picker(installed.directory, { BUN_OPTIONS: '--preload=./observe.mjs' });
+    await unreadable.see('No matching chats.');
+    unreadable.send('\t');
+    await unreadable.see('Picker terminal restored: true');
+    await unreadable.see('Genu does not recognize a chat store layout or saved record.');
+    assert.equal(await unreadable.exited, 1);
+    const terminalError = 'genu --resume needs an interactive terminal. Run genu chats to list saved chats without one.';
+    for (const redirect of ['</dev/null', '>/dev/null']) {
+      const picker = installed.picker(folder, {}, redirect);
+      await picker.see(terminalError);
+      assert.equal(await picker.exited, 1);
+      assert.ok(!picker.output.includes('Current workspace'));
+    }
+    assert.deepEqual(await readdir(directory), ['state.sqlite']);
+    await rm(file);
+
+    await t.test('four saved chats fit a 24-by-8 pane without hiding the keys', async () => {
+      const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+      const storage = await openNodeSqliteStorage(file);
+      const items: Record<string, { title: string; deleted: boolean }> = {};
+      try {
+        for (let n = 1; n <= 4; n++) {
+          const id = n === 1 ? rootId : await storage.mintId<ConversationId>();
+          items[id] = { title: `🪴 Notes ${n}`, deleted: false };
+          const agent = await storage.mintId<DocumentId>();
+          await storage.commit([{ type: 'conversation', value: { id } },
+            { type: 'document.create', record: { id: agent, kind: 'pi.agent', scope: { kind: 'conversation', conversationId: id },
+              history: 'rewindable', fork: 'asOf' }, content: { version: 1, kind: 'base', value: { cwd: folder } } }], ctx);
+        }
+        const id = await storage.mintId<DocumentId>();
+        await storage.commit([{ type: 'document.create', record: { id, kind: 'genu.conversations', scope: { kind: 'session' } },
+          content: { version: 1, kind: 'base', value: { selectedId: rootId, items } } }], ctx);
+      } finally { await storage.close(ctx); }
+
+      const size = { cols: 24, rows: 8 };
+      const picker = installed.picker(folder, { BUN_OPTIONS: '--preload=./observe.mjs' }, '', size);
+      await picker.see('› 🪴 Notes 4');
+      picker.send('\x1b[B'.repeat(3));
+      await picker.see('› 🪴 Notes 1');
+      picker.send('\tABCDEFGHIJKLMNOPQRSTUVWX');
+      await picker.see('QRSTUVWX');
+      picker.send('\x1b');
+      await picker.see('Picker terminal restored: true');
+      await picker.see('No chat opened.');
+      assert.equal(await picker.exited, 0);
+      assert.equal(existsSync(`${file}.owner.sqlite`), false);
+
+      const frames = picker.output.split('Picker terminal restored:')[0].split('\x1b[H\x1b[2J').slice(1);
+      for (const frame of frames) {
+        const widths = frame.split('\n').map(line => Bun.stringWidth(line));
+        const height = widths.reduce((sum, width) => sum + Math.max(1, Math.ceil(width / size.cols)), 0);
+        assert.ok(height <= size.rows, `Frame uses ${height} rows in a ${size.cols}×${size.rows} pane:\n${frame}`);
+        assert.ok(widths.every(width => width < size.cols), frame);
+        assert.match(frame, /Tab: scope ↑↓: move\nEnter: open Esc: cancel/);
+      }
+      assert.match(frames[0], /Scope: local/);
+      assert.equal(frames[0].split('\n').length, 8); // Four controls, three chats, and the cursor.
+      assert.match(frames.at(-1)!, /Scope: all[\s\S]+QRSTUVWX\nNo matching chats\./);
+    });
+  });
+
+test('installed picker refuses stale choices without fallback or recreating a store',
+  { skip: process.platform === 'win32', timeout: 15000 }, async t => {
+    const installed = await installedFixture(t);
+    const atlas = join(installed.directory, 'Atlas'), cedar = join(installed.directory, 'Cedar');
+    await mkdir(atlas);
+    await mkdir(cedar);
+    await writeFile(installed.catalog, JSON.stringify(hostCatalog()));
+    const seed = installed.launch(atlas);
+    await seed.see('you> ');
+    seed.send('/new Old chat');
+    await seed.see('Old chat (current)');
+    const oldId = /conversation> (\d+): Old chat \(current\)/.exec(seed.stdout)?.[1];
+    assert.ok(oldId);
+    const from = seed.stdout.length;
+    seed.send('/open 1');
+    await seed.see('conversation> 1: Untitled (current)\nWorkspace:', from);
+    await seed.quit();
+
+    const picker = installed.picker(atlas);
+    await picker.see(`› Old chat  ${atlas}`);
+    const remove = installed.launch(atlas);
+    await remove.see('you> ');
+    remove.send(`/delete ${oldId}`);
+    await remove.see(`Type DELETE ${oldId} to confirm`);
+    remove.send(`DELETE ${oldId}`);
+    await remove.see(`Logically deleted Conversation ${oldId}.`);
+    await remove.quit();
+    const unavailable = 'That saved chat is no longer available. Run genu --resume to choose again.';
+    async function refuse(picker: ReturnType<typeof installed.picker>, message: string) {
+      picker.send('\r');
+      await picker.see(message);
+      assert.equal(await picker.exited, 1);
+      assert.ok(!picker.output.includes('you> '));
+    }
+    await refuse(picker, unavailable);
+    const unchanged = installed.launch(atlas);
+    await unchanged.see('conversation> 1: Untitled (current)');
+    await unchanged.quit();
+
+    const moved = installed.picker(cedar);
+    await moved.see('No matching chats.');
+    moved.send('\t');
+    await moved.see(`› Untitled  ${atlas}`);
+    const original = join(installed.directory, 'renamed');
+    await rename(atlas, original);
+    await symlink(cedar, atlas);
+    await refuse(moved, 'Genu cannot open the saved workspace folder.');
+    assert.equal(existsSync(installed.stateDir(cedar)), false);
+    await rm(atlas);
+    await rename(original, atlas);
+
+    const absent = installed.picker(atlas);
+    await absent.see(`› Untitled  ${atlas}`);
+    await rename(installed.stateDir(atlas), join(installed.directory, 'removed-store'));
+    await refuse(absent, unavailable);
+    assert.equal(existsSync(installed.stateDir(atlas)), false);
+  });
+
+test('installed chat refuses managed directory, database and owner aliases before opening SQLite',
+  { skip: process.platform === 'win32', timeout: 12000 }, async t => {
+    const installed = await installedFixture(t);
+    const workspace = join(installed.directory, 'workspace');
+    const external = join(installed.directory, 'unmanaged');
+    for (const folder of [workspace, external, installed.root]) await mkdir(folder, { recursive: true });
+    await writeFile(installed.catalog, JSON.stringify(hostCatalog()));
+    const directory = installed.stateDir(workspace);
+    const outsideFile = join(external, 'outside-file');
+    await writeFile(outsideFile, 'Keep these bytes.');
+    async function refused() {
+      const diagnostic = 'Genu cannot use this workspace store path. Keep the files unchanged and see Saved work in the Genu README.\n';
+      for (const args of [[], ['chats'], ['chats', '--all']]) {
+        const child = installed.launch(workspace, {}, ...args);
+        child.child.stdin.end(args.length ? undefined : '/quit\n');
+        assert.deepEqual(await child.closed, [1, null], child.stderr);
+        assert.equal(child.stdout, '');
+        assert.equal(child.stderr, diagnostic + (args.includes('--all') ? 'To search one workspace, run genu chats there.\n' : ''));
+      }
+      assert.equal(await readFile(outsideFile, 'utf8'), 'Keep these bytes.');
+      assert.deepEqual(await readdir(external), ['outside-file']);
+    }
+    await symlink(external, directory);
+    await refused();
+    await rm(directory);
+    await mkdir(directory);
+    for (const name of ['state.sqlite', 'state.sqlite.owner.sqlite', 'state.sqlite-wal']) {
+      const file = join(directory, name);
+      for (const alias of [symlink, link]) {
+        await alias(outsideFile, file);
+        await refused();
+        assert.deepEqual(await readdir(directory), [name]);
+        await rm(file);
+      }
+    }
+  });
 
 test('foreground command: empty pipe, quit, signal and color environments need no model', { timeout: 15000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'genu-terminal-'));

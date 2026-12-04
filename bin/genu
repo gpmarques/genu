@@ -1,0 +1,17 @@
+#!/bin/sh
+
+if ! version=$(bun --version 2>/dev/null) || [ "$version" != '1.4.4' ]; then
+  printf '%s\n' 'Genu requires Bun 1.4.4 on PATH. Install that version, then try again.' >&2
+  exit 1
+fi
+
+src=${HOME:+$HOME/.local/share/genu/src}
+for file in cli.ts chat.ts application.ts terminal.ts conversations.ts workspaces.ts history.ts picker.ts; do
+  if [ -z "$src" ] || [ ! -f "$src/$file" ] || [ ! -r "$src/$file" ]; then
+    printf '%s\n' 'Genu could not find its installed files. Repeat the install steps in the Genu README.' >&2
+    exit 1
+  fi
+done
+
+# Do not load the caller's bunfig.toml.
+exec bun --config=/dev/null --no-env-file --no-install "$src/cli.ts" "$@"

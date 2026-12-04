@@ -1,17 +1,20 @@
-import { stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { withCancel, withAbortSignal, withoutAbortSignal, awaitWithContext } from '@earendil-works/chord/context';
 import { Harness, AgentDoc, AssistantEntry, ConversationBusy, defineDoc, ROOT_CONVERSATION_ID, ToolResultEntry } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
+import { CONVERSATION_METADATA_KIND, SAVED_CHAT_UNAVAILABLE, assistantText, conversationTitle, isConversationMetadata, object, safeText, validId,
+  type ConversationMetadata } from './conversations.ts';
 
 import type { Context } from '@earendil-works/chord';
-import type { AssistantMessage, Models, ToolResultMessage } from '@earendil-works/pi-ai';
+import type { Models, ToolResultMessage } from '@earendil-works/pi-ai';
 import type { CodemodeNestedCall } from '@earendil-works/pi-durable/codemode';
 import type { AgentChange, Registry, Storage, InputSubmissionDraft, SettledSubmissionRecord,
   ConversationId, EntryId, TaskId, SubmissionId, ToolSlot, NestedToolSlot, ConversationView, ConversationWatch,
   Conversation, ConversationRecord, LiveState, InboxState, EntryRecord, HarnessInspection, Cursor, Submission, SubmissionRecord, Tx,
 } from '@earendil-works/pi-durable';
 
-export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange };
+type InstalledSelection = { folder: string; id?: number };
+export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange; installed?: InstalledSelection };
 export type Input = { text: string; requestId: string } & Pick<InputSubmissionDraft, 'whenBusy'>;
 export type Answer = { entryId: EntryId; taskId: TaskId; text: string };
 export type Result = { receipt: SettledSubmissionRecord; answer?: Answer };
@@ -30,8 +33,8 @@ export type SelectionOutcome = { state: 'unchanged' } |
   { state: 'committed'; conversationId: ConversationId } | { state: 'uncertain'; conversationId: ConversationId };
 export type ManagementErrorCode = 'InvalidInput' | 'ConversationNotFound' | 'ConversationDeleted' |
   'ConversationOwned' | 'ClientClosed' | 'ApplicationClosed' | 'CurrentConversation' | 'StartupSelected' |
-  'ConversationAttached' | 'ConversationOpening' | 'WorkPending' | 'TitleChanged' | 'ModelUnavailable' |
-  'WorkingDirectoryUnavailable' | 'ExtensionUnavailable' | 'ToolUnavailable' | 'MetadataInvalid' |
+  'ConversationAttached' | 'ConversationOpening' | 'WorkPending' | 'TitleChanged' | 'ModelUnavailable' | 'SavedChatUnavailable' |
+  'WorkingDirectoryUnavailable' | 'WorkspaceMismatch' | 'ExtensionUnavailable' | 'ToolUnavailable' | 'MetadataInvalid' |
   'Cancelled' | 'SelectionUncertain' | 'HostFailed';
 export type ManagementFailure = Error & {
   readonly code: ManagementErrorCode; readonly mutation: 'none' | 'committed' | 'uncertain';
@@ -48,8 +51,10 @@ class ManagedFailure extends Error implements ManagementFailure {
   }
 }
 export function isManagementFailure(value: unknown): value is ManagementFailure { return value instanceof ManagedFailure; }
+type ChatLocation = { cwd: string; model: { provider: string; modelId: string } };
 export type View = {
   conversation: ConversationInfo;
+  location?: ChatLocation;
   initial: boolean; revision: number; pending: boolean;
   response?: { taskId: TaskId; thinking: string; text: string; tools: readonly ToolActivity[] };
   codemode?: readonly CodemodeActivity[];
@@ -79,18 +84,8 @@ type InternalClient = {
   end(reason: ClientEnd['reason'], error?: unknown): Promise<void>;
   report(problem: NonNullable<View['problem']>): void;
 };
-type ConversationMetadata = { selectedId: number; items: Record<string, { title: string; deleted: boolean }> };
 const metadataDefaults = (): ConversationMetadata => ({ selectedId: ROOT_CONVERSATION_ID, items: {} });
-const ConversationMetadataDoc = defineDoc({ kind: 'genu.conversations', version: 1, scope: 'session', initial: metadataDefaults });
-function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value); }
-function safeText(value: string) { return value.length > 0 && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value); }
-function validId(value: number) { return Number.isSafeInteger(value) && value > 0; }
-function isConversationMetadata(value: unknown): value is ConversationMetadata {
-  return object(value) && Object.keys(value).length === 2 && typeof value.selectedId === 'number' && validId(value.selectedId) &&
-    object(value.items) && Object.entries(value.items).every(([key, item]) => /^[1-9][0-9]*$/.test(key) &&
-      validId(Number(key)) && String(Number(key)) === key && object(item) && Object.keys(item).length === 2 &&
-      typeof item.title === 'string' && safeText(item.title) && typeof item.deleted === 'boolean');
-}
+const ConversationMetadataDoc = defineDoc({ kind: CONVERSATION_METADATA_KIND, version: 1, scope: 'session', initial: metadataDefaults });
 async function savedMetadata(harness: Harness, context: Context): Promise<ConversationMetadata | undefined> {
   try {
     const saved = await harness.snapshot(ConversationMetadataDoc, context);
@@ -121,12 +116,25 @@ function member(rows: readonly ConversationRecord[], saved: ConversationMetadata
   if (saved.items[String(id)]?.deleted) throw new ManagedFailure('ConversationDeleted', 'The Conversation is logically deleted. Its history remains saved.');
   return record;
 }
-async function validateConversation(harness: Harness, id: ConversationId, models: Models, registry: Registry, context: Context) {
+function workspaceMismatch() {
+  return new ManagedFailure('WorkspaceMismatch', 'This store contains a chat or unfinished work with a different or unknown workspace folder. Genu did not run it. See Saved work in the Genu README.');
+}
+async function validateWorkspace(folder: string, cwd: string | undefined) {
+  if (cwd === folder) {
+    try { if (await realpath(cwd) === folder && (await stat(cwd)).isDirectory()) return; }
+    catch { /* A missing or unreadable folder is not a usable workspace. */ }
+  }
+  throw workspaceMismatch();
+}
+async function validateConversation(harness: Harness, id: ConversationId, models: Models, registry: Registry, context: Context,
+  installed?: InstalledSelection) {
   const conversation = await harness.conversation(id, context);
   if (!conversation) throw new ManagedFailure('ConversationNotFound', 'The saved Conversation does not exist.');
   const saved = await harness.snapshot(AgentDoc, id, context);
+  if (installed) await validateWorkspace(installed.folder, saved?.cwd);
   const resolved = await conversation.agent(context);
   if (!resolved.model || !models.getModel(resolved.model.provider, resolved.model.modelId)) {
+    if (installed) throw new ManagedFailure('ModelUnavailable', 'The saved model is not configured. Keep its provider and model IDs. Run genu --help for model setup.');
     const model = resolved.model;
     const safe = model && [model.provider, model.modelId].every(value => typeof value === 'string' && safeText(value));
     const detail = safe ? `Saved model ${model.provider}/${model.modelId} is not configured.` : 'The saved model reference is unavailable.';
@@ -143,11 +151,11 @@ async function validateConversation(harness: Harness, id: ConversationId, models
     }
   }
   // Keep native filesystem error identity on startup; management wraps it at its own boundary.
-  if (!resolved.cwd || !(await stat(resolved.cwd)).isDirectory()) {
+  if (!resolved.cwd || (!installed && !(await stat(resolved.cwd)).isDirectory())) {
     throw new ManagedFailure('WorkingDirectoryUnavailable', `Conversation ${id}: the saved working directory is unavailable.`);
   }
   context.abortSignal?.throwIfAborted();
-  return conversation;
+  return { conversation, location: { cwd: resolved.cwd, model: resolved.model } satisfies ChatLocation };
 }
 function visibleAncestor(rows: readonly ConversationRecord[], id: ConversationId): ConversationRecord {
   const seen = new Set<ConversationId>();
@@ -167,15 +175,12 @@ function failure(code: string, message: string, cause?: unknown, details: {reque
   return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...details });
 }
 /** Only this Module's authentic management failure can supply a Host diagnostic. */
-export function applicationDiagnostic(error: unknown): string | undefined {
-  return isManagementFailure(error) ? error.message : undefined;
+export function applicationDiagnostic(error: unknown, installed = false): string | undefined {
+  if (isManagementFailure(error) && (!installed || ['WorkspaceMismatch', 'ModelUnavailable', 'SavedChatUnavailable'].includes(error.code))) return error.message;
 }
 function combined(errors: unknown[], message: string) {
   if (errors.length === 1) return errors[0];
   return new AggregateError(errors, message);
-}
-function textOf(message: Pick<AssistantMessage, 'content'> | undefined) {
-  return (message?.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('');
 }
 function codemodeResult(entry: EntryRecord | undefined, parent: EntryRecord | undefined) {
   if (!ToolResultEntry.is(entry)) return;
@@ -261,14 +266,14 @@ function answerOf(entry: EntryRecord | undefined): Answer {
   if (!AssistantEntry.is(entry) || !entry.byTaskId || !message) {
     throw failure('ReconciliationFailed', 'The saved answer or its native task attribution is missing.');
   }
-  return { entryId: entry.id, taskId: entry.byTaskId, text: textOf(message) };
+  return { entryId: entry.id, taskId: entry.byTaskId, text: assistantText(message.content) };
 }
 
 /**
  * Transfer Storage ownership, including on failed open. Models and Registry stay host-owned.
  * The host Context is borrowed, never a Client prompt context.
  */
-export async function openApplication({ models, registry, storage, agent }: ApplicationOptions, context: Context): Promise<Application> {
+export async function openApplication({ models, registry, storage, agent, installed }: ApplicationOptions, context: Context): Promise<Application> {
   const cleanup = withoutAbortSignal(context);
   const environments = new Map<string | undefined, NodeExecutionEnv>();
   let harness: Harness | undefined;
@@ -284,21 +289,37 @@ export async function openApplication({ models, registry, storage, agent }: Appl
     const persisted = await savedMetadata(harness, context);
     const saved = persisted ?? metadataDefaults();
     let rows = await records(harness, context);
-    if (!persisted && !rows.some(row => row.id === ROOT_CONVERSATION_ID)) {
+    // Inspect the store while paused, using each work item's own Conversation (not its visible owner).
+    const work = new Set([...initialInspection.tasks.map(task => task.record.conversationId),
+      ...initialInspection.submissions.map(record => record.conversationId)]);
+    if (installed) agent = { ...agent, cwd: installed.folder };
+    const chosen = installed?.id;
+    if (chosen === undefined && !persisted && !rows.some(row => row.id === ROOT_CONVERSATION_ID)) {
+      if (installed) {
+        if (rows.length || work.size) throw workspaceMismatch();
+        await validateWorkspace(installed.folder, installed.folder);
+      }
       await harness.root(context, { agent });
       rows = await records(harness, context);
     }
-    const selected = member(rows, saved, saved.selectedId);
-    const validation = new Set([selected.id, ...initialInspection.tasks.map(task => task.record.conversationId),
-      ...initialInspection.submissions.map(record => record.conversationId)]);
+    let selected: ConversationRecord;
+    try { selected = member(rows, saved, chosen ?? saved.selectedId); }
+    catch (cause) {
+      if (chosen === undefined) throw cause;
+      throw new ManagedFailure('SavedChatUnavailable', SAVED_CHAT_UNAVAILABLE, cause);
+    }
+    const validation = new Set([selected.id, ...work]);
     for (const id of validation) {
       const ancestor = visibleAncestor(rows, id);
       if (saved.items[String(ancestor.id)]?.deleted) {
         throw new ManagedFailure('ConversationDeleted', `Conversation ${id}: saved work belongs to a logically deleted Conversation.`);
       }
-      await validateConversation(harness, id, models, registry, context);
+      await validateConversation(harness, id, models, registry, context, installed);
     }
-    return createApplication(harness, selected.id, storage, environments, initialInspection, models, registry, agent, cleanup);
+    if (chosen !== undefined && chosen !== saved.selectedId) {
+      await harness.commit(async tx => { const doc = await tx.doc(ConversationMetadataDoc); doc.selectedId = chosen; }, context);
+    }
+    return createApplication(harness, selected.id, storage, environments, initialInspection, models, registry, agent, cleanup, installed);
   } catch (primary) {
     const errors = [primary];
     try {
@@ -314,7 +335,7 @@ export async function openApplication({ models, registry, storage, agent }: Appl
 
 function createApplication(harness: Harness, defaultConversationId: ConversationId, storage: Storage,
   environments: Map<string | undefined, NodeExecutionEnv>, initialInspection: HarnessInspection,
-  models: Models, registry: Registry, agent: AgentChange, cleanup: Context): Application {
+  models: Models, registry: Registry, agent: AgentChange, cleanup: Context, installed?: InstalledSelection): Application {
   const attachments = new Set<InternalClient>();
   const opening = new Set<Promise<unknown>>();
   const recovering = new Set<Promise<void>>();
@@ -422,7 +443,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           conversationId: task.record.conversationId, code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.',
         });
         return rows.filter(row => !row.owner && !saved.items[String(row.id)]?.deleted).map(row => ({
-          id: row.id, title: saved.items[String(row.id)]?.title ?? 'Untitled', current: row.id === source.id,
+          id: row.id, title: conversationTitle(saved, row.id), current: row.id === source.id,
           deleteRefusal: deleteRefusal(source, row.id, saved.selectedId, inspection),
           problems: [...currentProblems.values()].filter(problem => visibleAncestor(rows, problem.conversationId).id === row.id),
         }));
@@ -447,7 +468,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       if (!safeText(title)) throw new ManagedFailure('InvalidInput', 'Use a nonempty single-line title.');
       const saved = await metadata(harness, operation);
       const row = member(await records(harness, operation), saved, change.id);
-      const previous = saved.items[String(row.id)]?.title ?? 'Untitled';
+      const previous = conversationTitle(saved, row.id);
       if (change.kind === 'delete') {
         if (previous !== title) throw new ManagedFailure('TitleChanged', 'The Conversation title changed. List it and confirm again.');
         const early = deleteRefusal(source, row.id, saved.selectedId);
@@ -540,7 +561,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           }
           const saved = await metadata(harness, operation.context);
           member(await records(harness, operation.context), saved, target!);
-          candidate!.retitle(saved.items[String(target)]?.title ?? 'Untitled');
+          candidate!.retitle(conversationTitle(saved, target!));
           operation.context.abortSignal?.throwIfAborted();
           if (saved.selectedId !== target) {
             state.mutation = 'uncertain'; state.selection = { state: 'uncertain', conversationId: target! };
@@ -691,6 +712,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     function onStageAbort() { void end('detached'); }
     stage.context.abortSignal!.addEventListener('abort', onStageAbort, { once: true });
 
+    let location: ChatLocation | undefined;
     async function deliver(initial = false, savedScripts: readonly CodemodeActivity[] = []) {
       if (!active || !visible) return;
       // These built-in document kinds are validated and owned by the native Harness.
@@ -732,7 +754,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         thinking: (message?.content ?? [])
           .filter((part): part is Extract<typeof part, {type: 'thinking'}> => part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string')
           .map(part => part.thinking).join(''),
-        text: textOf(message),
+        text: assistantText(message?.content ?? []),
         tools: [...(live?.tools ?? []), ...(live?.nestedTools ?? [])].filter(slot => !codemode?.categorized.has(slot)).map(slot => ({
           key: `${slot.taskId ?? taskId}:${slot.callId}`, name: slot.name,
           state: slot.status, output: slot.output ?? '',
@@ -740,6 +762,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       } : undefined;
       const view = {
         conversation: { id, title: titleForClient },
+        ...(location ? { location } : {}),
         initial, revision: ++revision,
         pending: !!live?.run || !!(current?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
         ...(response ? { response } : {}), ...(completed ? { completed } : {}),
@@ -862,8 +885,10 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
 
     try {
       stage.context.abortSignal!.throwIfAborted();
-      conversation = await validateConversation(harness, id, models, registry, stage.context);
-      titleForClient = (await metadata(harness, stage.context)).items[String(id)]?.title ?? 'Untitled';
+      const checked = await validateConversation(harness, id, models, registry, stage.context, installed);
+      conversation = checked.conversation;
+      if (installed) location = checked.location;
+      titleForClient = conversationTitle(await metadata(harness, stage.context), id);
       const acquired = await conversation.watch(child.context);
       if (!active) { await acquired.stop(); throw new ManagedFailure('ClientClosed', 'The candidate closed during acquisition.'); }
       watch = acquired;

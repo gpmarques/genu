@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Genu in chat | Genu Gate 1 mockup</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #11151b;
+      color: #ebeff5;
+      font: 100%/1.5 system-ui, sans-serif;
+    }
+
+    body { margin: 0; }
+    main { max-width: 48rem; margin: 0 auto; padding: 2rem 1rem; }
+    h1 { margin: 0; }
+    a { color: #9bd6ff; }
+
+    pre {
+      padding: 1rem;
+      border: 1px solid #536174;
+      border-radius: 0.5rem;
+      background: #1b222d;
+      font: 1rem/1.55 ui-monospace, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .entry { color: #9bd6ff; }
+    .stage { color: #cbd1db; font-style: italic; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Genu in chat</h1>
+    <p>A workspace is the folder where Genu works. Atlas and Cedar use the same model connection. A saved chat keeps its own folder and model.</p>
+    <p>Gate 1 mockup. Commands and chat IDs are examples. Italic text in brackets is a review note.</p>
+    <p><a href="shell.html">Read the shell example</a></p>
+
+    <h2>Terminal 1: Atlas</h2>
+    <pre aria-label="Atlas chat transcript"><span class="entry">~/work/atlas $ genu</span>
+New chat: 1
+Chat folder: ~/work/atlas
+Model: Qwen3
+Type /help for chat commands.
+
+<span class="entry">you&gt; /help</span>
+Chat commands for this workspace: ~/work/atlas
+/help                 Show chat commands.
+/new [title]          Start a chat.
+/list                 List saved chats.
+/open &lt;id&gt;            Open a saved chat.
+/rename &lt;id&gt; &lt;title&gt;  Rename a chat.
+/delete &lt;id&gt;          Delete a chat.
+/quit                 Return to the shell.
+
+<span class="entry">you&gt; How do I start the README?</span>
+agent&gt; Start with one sentence that says what Atlas does.
+
+<span class="entry">you&gt; /quit</span>
+<span class="entry">~/work/atlas $ genu</span>
+Resumed chat: 1
+Chat folder: ~/work/atlas
+Model: Qwen3
+Type /help for chat commands.
+
+<span class="entry">you&gt;</span></pre>
+
+    <h2>Terminal 2: Cedar</h2>
+    <pre aria-label="Cedar chat transcript"><span class="stage">[Atlas stays open in Terminal 1.]</span>
+<span class="entry">~/work/cedar $ genu</span>
+New chat: 1
+Chat folder: ~/work/cedar
+Model: Qwen3
+Type /help for chat commands.
+
+<span class="entry">you&gt; What goes in the Cedar README?</span>
+agent&gt; Use one sentence to explain what Cedar does. Then show how to start.
+
+<span class="entry">you&gt;</span></pre>
+
+    <p><a href="shell.html#third-terminal">Find both saved replies from a third terminal</a> while Atlas and Cedar stay open. Use the <a href="shell.html#resume-picker">shell picker</a> to choose a chat in another workspace.</p>
+
+    <h2>Recover an interrupted Atlas chat</h2>
+    <pre aria-label="Atlas interruption and recovery transcript"><span class="stage">[Terminal 1: Atlas]</span>
+<span class="entry">you&gt; Suggest a first line for the Atlas setup section.</span>
+<span class="stage">[Genu stops in Atlas before it replies.]</span>
+
+<span class="stage">[Terminal 2: Cedar stays open. Atlas is still closed.]</span>
+<span class="entry">you&gt; What should Cedar readers try first?</span>
+agent&gt; Ask readers to run the smallest Cedar example.
+
+<span class="stage">[Terminal 1: You reopen Genu in Atlas.]</span>
+<span class="entry">~/work/atlas $ genu</span>
+Resumed chat: 1
+Chat folder: ~/work/atlas
+Model: Qwen3
+Type /help for chat commands.
+
+<span class="stage">[Genu resumes the saved work. You do not enter the prompt again.]</span>
+agent&gt; Start with the command that installs Atlas.</pre>
+  </main>
+</body>
+</html>

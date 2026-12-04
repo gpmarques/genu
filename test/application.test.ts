@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fork } from 'node:child_process';
@@ -999,6 +999,60 @@ test('s2: paused recovery reconciles an unselected input and routes owned proble
   const rows = await client.list(ctx);
   assert.ok(rows.find(row => row.id === parent.id)!.problems.some(problem => problem.conversationId === child.id && problem.code === 'BlockedWork'));
   assert.ok(selectedViews.every(view => !view.problem), 'unrelated owned work must not become this Client\'s problem');
+});
+
+test('installed application refuses a foreign saved chat or unfinished owned work before activation', { timeout: 10000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), 'genu-workspace-validation-')));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const foreign = join(folder, 'foreign');
+  await mkdir(foreign);
+  for (const location of ['selected', 'owned', 'queued', 'open'] as const) {
+    const file = join(folder, `${location}.sqlite`), gate = Promise.withResolvers<void>();
+    const original = fixture({ reply: () => [{ text: 'interrupted', gate: gate.promise }] });
+    const native = fixture();
+    const seed = await Harness.open(await openNodeSqliteStorage(file), original, ctx);
+    let target: Conversation | undefined;
+    try {
+      const root = await seed.root(ctx, { agent: { ...original.agent, cwd: location === 'selected' ? foreign : folder } });
+      await seed.commit(tx => tx.doc(metadataDoc), ctx);
+      if (location === 'open') {
+        target = await seed.createConversation({ ownership: { kind: 'ownerless' }, agent: { ...original.agent, cwd: foreign } }, ctx);
+      } else if (location === 'queued') {
+        target = await seed.createConversation({ ownership: { kind: 'ownerless' }, agent: { ...original.agent, cwd: null } }, ctx);
+        await seed.commit(tx => tx.createSubmission({ type: 'input', conversationId: target!.id, status: 'queued' }), ctx);
+      } else if (location === 'owned') {
+        const owner = await root.commit(tx => tx.createTask(parkedTask, null, { ownership: { kind: 'conversation' }, background: true }), ctx);
+        target = await seed.createConversation({ ownership: { kind: 'task', taskId: owner }, agent: { cwd: foreign } }, ctx);
+        await target.submit({ type: 'input', content: 'unfinished foreign input', requestId: 'foreign' }, ctx);
+        await until(() => original.requests.length === 1);
+        assert.ok((await seed.inspect(ctx)).submissions.some(receipt => receipt.conversationId === target?.id && receipt.status === 'placed'));
+      }
+    } finally { await seed.close(ctx); }
+    const options = { ...native, installed: { folder }, storage: await openNodeSqliteStorage(file) };
+    const wrongFolder = (error: unknown) => isManagementFailure(error) && error.code === 'WorkspaceMismatch';
+    if (location === 'open') {
+      const app = await openApplication(options, ctx);
+      try {
+        const source = await app.attach(rootId, () => {}, ctx), views: View[] = [];
+        await assert.rejects(source.open(target!.id, view => views.push(view), ctx), wrongFolder);
+        assert.equal(app.defaultConversationId, rootId);
+        assert.deepEqual(views, []);
+      } finally { await app.close(ctx); }
+    } else {
+      await assert.rejects(async () => {
+        const app = await openApplication(options, ctx);
+        await app.close(ctx);
+      }, wrongFolder);
+    }
+    assert.equal(native.requests.length, 0);
+    const saved = await Harness.open(await openNodeSqliteStorage(file), native, ctx);
+    try {
+      assert.deepEqual(await saved.snapshot(metadataDoc, ctx), { items: {}, selectedId: rootId });
+      if (location === 'owned' || location === 'queued') {
+        assert.ok((await saved.inspect(ctx)).submissions.some(receipt => receipt.conversationId === target?.id));
+      }
+    } finally { await saved.close(ctx); }
+  }
 });
 
 test('s2: committed source cleanup failure notifies fatal ownership, but observer failure stays local', { timeout: 10000 }, async t => {

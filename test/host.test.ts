@@ -12,12 +12,15 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
-import { Harness, defineDoc, defineExtension, defineTool, ROOT_CONVERSATION_ID as rootId,
+import { AgentDoc, Harness, defineDoc, defineExtension, defineTool, ROOT_CONVERSATION_ID as rootId,
   type ConversationId, type DocumentId, type EntryId, type SubmissionId, type TaskId } from '@earendil-works/pi-durable';
+import { createReadTool } from '@earendil-works/pi-durable/tools';
 import { InMemoryCredentialStore, Type } from '@earendil-works/pi-ai';
 import { fixture, hostCatalog, until, isRecordedEvent, type RecordedEvent } from './fixtures/provider.ts';
 import { openApplication } from '../src/application.ts';
 import { runTerminal } from '../src/terminal.ts';
+
+const interruptionWarning = 'A tool call was interrupted. Genu cannot confirm what changed.\n';
 
 test('installed help runs from a separate workspace without creating state', { skip: process.platform === 'win32' }, async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'genu installed ')));
@@ -149,7 +152,13 @@ async function installedFixture(t: TestContext) {
   const stateDir = (folder: string) => join(root, createHash('sha256').update(folder).digest('hex'));
   const legacy = join(directory, 'legacy');
   function launch(cwd: string, overrides: NodeJS.ProcessEnv = {}, ...args: string[]) {
-    const child = spawn('/bin/sh', ['-c', 'exec genu "$@"', 'sh', ...args], { cwd,
+    return start('/bin/sh', ['-c', 'exec genu "$@"', 'sh', ...args], cwd, overrides);
+  }
+  function launchSource(cwd: string, overrides: NodeJS.ProcessEnv) {
+    return start(process.execPath, ['--config=/dev/null', '--no-env-file', '--no-install', join(project, 'src/chat.ts')], cwd, overrides);
+  }
+  function start(command: string, args: string[], cwd: string, overrides: NodeJS.ProcessEnv) {
+    const child = spawn(command, args, { cwd,
       env: { HOME: home, PATH: bin, NO_COLOR: '1', CHAT_DATA_DIR: legacy, ...overrides } });
     let stdout = '', stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -191,7 +200,202 @@ async function installedFixture(t: TestContext) {
       },
     };
   }
-  return { directory, catalog, root, stateDir, launch, legacy, picker };
+  return { directory, home, catalog, root, stateDir, launch, launchSource, legacy, picker };
+}
+
+for (const launch of ['source', 'installed'] as const) {
+  test(`recovery/folded-reset: ${launch} reports once at the native write cutoff`,
+    { timeout: 20000, skip: process.platform === 'win32' }, async t => {
+      const installed = await installedFixture(t);
+      const catalog = hostCatalog('http://127.0.0.1:1/v1');
+      catalog.default = { provider: 'fixture', modelId: 'fixture' };
+      catalog.providers[0].id = 'fixture';
+      catalog.models = [{ ...catalog.models[0], provider: 'fixture', id: 'fixture' }];
+      await writeFile(installed.catalog, JSON.stringify(catalog));
+      const preload = join(installed.directory, 'folded-reset.mjs');
+      await writeFile(preload, `import assert from 'node:assert/strict';
+import { appendFileSync } from 'node:fs';
+import { Harness, defineExtension, defineTool, ToolResultEntry } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-durable'))};
+import { Type } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-ai'))};
+import { fixture } from ${JSON.stringify(new URL('./fixtures/provider.ts', import.meta.url).href)};
+const { FOLDED_MODE: mode, FOLDED_TRACE: trace } = process.env;
+const reset = ['queued', 'backpressure', 'throw', 'late'].includes(mode);
+const record = event => appendFileSync(trace, event + '\\n');
+globalThis.fetch = () => { record('unexpected fetch'); throw new Error('Offline fixture'); };
+const unsafe = defineTool({ name: 'fixture_unsafe', description: 'Must not replay', parameters: Type.Object({}), replay: 'unsafe',
+  async execute() { record('unexpected replay'); throw new Error('Unsafe tool replayed'); } });
+const handoff = defineTool({ name: 'fixture_handoff', description: 'Hand off fixture context', parameters: Type.Object({}), replay: 'safe',
+  execute: async () => ({ output: [], control: { handoff: 'Handoff fixture context' } }) });
+const open = Harness.open;
+Harness.open = async (storage, options, context) => {
+  options.registry.install(defineExtension({ name: 'fixture-tool-crash', tools: [unsafe, handoff] }));
+  if (mode === 'unrelated' || mode === 'after-ready') {
+    const held = fixture({ reply: () => [{ gate: new Promise(() => {}) }] }).models;
+    options.models.streamSimple = held.streamSimple.bind(held);
+  }
+  const harness = await open(storage, options, context);
+  if (mode === 'unrelated') {
+    const { submissions } = await harness.inspect(context);
+    const unrelated = submissions.find(record => record.requestId === 'unrelated-fixture');
+    assert.equal(unrelated?.status, 'queued');
+    const getSubmission = harness.submission.bind(harness);
+    harness.submission = async (...args) => {
+      const handle = await getSubmission(...args);
+      if (handle?.id === unrelated.id) handle.wait = async () => {
+        record('unrelated receipt failed');
+        throw new Error('Unrelated queued receipt failed');
+      };
+      return handle;
+    };
+  }
+  if (mode === 'cancelled') {
+    const close = harness.close.bind(harness);
+    harness.close = async context => {
+      await close(context);
+      throw new Error('Cleanup failed after cancellation');
+    };
+  }
+  const get = harness.conversation.bind(harness);
+  harness.conversation = async (...args) => {
+    const conversation = await get(...args);
+    if (!conversation) return;
+    let postReadyInput = false;
+    if (mode === 'after-ready') {
+      const submit = conversation.submit.bind(conversation);
+      conversation.submit = (draft, context) => {
+        if (draft.content === 'fail after readiness') postReadyInput = true;
+        return submit(draft, context);
+      };
+    }
+    const watch = conversation.watch.bind(conversation);
+    conversation.watch = async context => {
+      if (mode === 'before-view') {
+        record('selected watch failed');
+        throw new Error('Selected watch failed before first view');
+      }
+      if (mode === 'cancelled') {
+        record('cancelled before view');
+        setImmediate(() => process.kill(process.pid, 'SIGTERM'));
+        return new Promise((_, reject) => context.abortSignal.addEventListener('abort', () => reject(context.abortSignal.reason), { once: true }));
+      }
+      const handle = await watch(context), start = handle.start.bind(handle);
+      if (mode === 'after-ready') handle.start = listener => start(async (...update) => {
+        if (postReadyInput) {
+          record('post-ready watch failed');
+          throw new Error('Watch failed after a new input');
+        }
+        await listener(...update);
+      });
+      if (!reset) return handle;
+      const held = Promise.withResolvers();
+      void handle.closed.then(held.resolve);
+      handle.start = () => start(async frame => {
+        if (frame.entries[0]?.kind !== 'pi.reset') { record('folded'); return; }
+        assert.equal(frame.entries[0].head, frame.entries[0].id);
+        assert.ok(frame.entries.every(entry => !ToolResultEntry.is(entry)));
+        record('cut');
+        await held.promise;
+      });
+      return handle;
+    };
+    return conversation;
+  };
+  return harness;
+};
+const write = process.stdout.write.bind(process.stdout);
+let releaseWrite;
+process.once('beforeExit', () => releaseWrite?.());
+process.stdout.write = (chunk, callback) => {
+  if (!reset || mode === 'queued') {
+    // Do not acknowledge the earlier write until Host can exit on its own.
+    record('held');
+    write(chunk);
+    releaseWrite = callback;
+    return false;
+  }
+  if (String(chunk) !== ${JSON.stringify(interruptionWarning)}) return write(chunk, callback);
+  record('accepted');
+  write(chunk);
+  if (mode === 'throw') throw new Error('Ambiguous stdout write');
+  if (mode === 'late') setImmediate(() => { record('late error'); callback(new Error('Late stdout callback error')); });
+  else releaseWrite = callback;
+  return false;
+};
+`);
+      const diagnostic = launch === 'source'
+        ? 'genu failed (1 operation/cleanup error). No input was automatically resubmitted.\n'
+        : 'Genu could not finish the chat session. Run genu --help. No input was automatically resubmitted.\n';
+      for (const mode of ['queued', 'backpressure', 'throw', 'late', 'before-view', 'cancelled', 'unrelated', 'after-ready'] as const) {
+        const reset = mode === 'queued' || mode === 'backpressure' || mode === 'throw' || mode === 'late';
+        const workspace = join(installed.directory, mode);
+        await mkdir(workspace);
+        const state = launch === 'source' ? join(workspace, 'state') : installed.stateDir(workspace);
+        await mkdir(state, { recursive: true });
+        await crashRecoveryFixture(state, workspace, installed.home,
+          reset ? 'crash-tool-reset' : mode === 'after-ready' ? 'crash-tool-handoff' : 'crash-tool-intent');
+        if (!reset && mode !== 'after-ready') {
+          await crashRecoveryFixture(state, workspace, installed.home, mode === 'unrelated' ? 'crash-tool-result-with-queued' : 'crash-tool-result');
+        }
+        const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+        async function receipts() {
+          const storage = await openNodeSqliteStorage(join(state, 'state.sqlite'));
+          try { return (await storage.scanSubmissions({ conversationId: rootId }, 16, undefined, ctx)).items; }
+          finally { await storage.close(ctx); }
+        }
+        const original = (await receipts()).find(record => record.requestId === 'original-tool-input');
+        assert.equal(original?.status, 'placed');
+        const trace = join(workspace, 'trace');
+        const host = (launch === 'source' ? installed.launchSource : installed.launch)(workspace, {
+          GENU_MODELS_FILE: installed.catalog, CHAT_DATA_DIR: state, TMPDIR: tmpdir(),
+          BUN_OPTIONS: '--preload=../folded-reset.mjs', FOLDED_TRACE: trace, FOLDED_MODE: mode,
+        });
+        host.child.stdin.end(mode === 'after-ready' ? 'fail after readiness\n' : undefined);
+        assert.deepEqual(await host.closed, [1, null], `${mode}: ${host.stdout}\n${host.stderr}`);
+        assert.ok(existsSync(trace), `${mode}: ${host.stdout}\n${host.stderr}`);
+        const events = (await readFile(trace, 'utf8')).trim().split('\n');
+        assert.ok(!events.some(event => event.startsWith('unexpected')), events.join('\n'));
+        const accepted = reset && mode !== 'queued';
+        assert.equal(events.filter(event => event === 'accepted').length, accepted ? 1 : 0);
+        if (reset) {
+          assert.ok(events.includes('folded') && events.includes('cut'), events.join('\n'));
+          assert.equal(events.filter(event => event === 'held').length, mode === 'queued' ? 1 : 0);
+          if (mode === 'late') assert.ok(events.includes('late error'));
+          const inputs = (await receipts()).filter(record => record.type === 'input');
+          assert.equal(inputs.length, 1);
+          const [receipt] = inputs;
+          assert.equal(receipt.id, original.id);
+          assert.equal(receipt.status, 'unanswered');
+          assert.equal(receipt.reason, 'reset');
+          assert.equal(receipt.answer, undefined);
+        } else {
+          const expectedEvent = { 'before-view': 'selected watch failed', cancelled: 'cancelled before view',
+            unrelated: 'unrelated receipt failed', 'after-ready': 'post-ready watch failed' }[mode];
+          assert.ok(events.includes(expectedEvent), events.join('\n'));
+        }
+        assert.equal(host.stdout.split(interruptionWarning).length - 1, accepted ? 1 : 0);
+        const fallback = mode === 'queued' || mode === 'before-view';
+        assert.equal(host.stderr, (fallback ? interruptionWarning : '') + diagnostic, mode);
+      }
+    });
+}
+
+async function crashRecoveryFixture(state: string, workspace: string, home: string, mode: string) {
+  const child = fork(new URL('./fixtures/reopen.ts', import.meta.url), [state, mode, workspace], {
+    cwd: workspace, env: { HOME: home, TMPDIR: tmpdir() }, silent: true,
+    execArgv: ['--config=/dev/null', '--no-env-file', '--no-install'],
+  });
+  let stderr = '', partial = false;
+  child.stderr!.on('data', data => { stderr += data; });
+  child.on('message', message => { if (isRecordedEvent(message) && message.stage === 'partial') partial = true; });
+  const closed = once(child, 'close');
+  try {
+    await until(() => partial || child.exitCode !== null || child.signalCode !== null);
+    assert.ok(partial, stderr);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await closed;
+  }
+  assert.equal(child.signalCode, 'SIGKILL');
 }
 
 test('installed chat isolates live workspaces and recovers the saved Atlas input after SIGKILL',
@@ -697,6 +901,71 @@ test('installed search finds receipt-linked text outside current context and exc
         request_id TEXT, status TEXT NOT NULL, record TEXT NOT NULL) STRICT`);
       assert.equal(await list(['--all', 'Untitled'], 1, allError), '', 'a nullable search scope is not the native table');
     } finally { db.close(); }
+  });
+
+test('compaction/terminal-order: installed PTY shows a plain line during the native wait',
+  { skip: process.platform === 'win32', timeout: 15000 }, async t => {
+    const installed = await installedFixture(t);
+    const folder = join(installed.directory, 'Compaction');
+    await mkdir(folder);
+    const releaseSummary = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    const notice = 'Summarizing older messages before replying.';
+    const seed = 'Seed reply: ' + 'word '.repeat(15000);
+    let summaryRequested = false;
+    const server = createServer(async (request, response) => {
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      requests.push(body);
+      const { model, messages } = JSON.parse(body) as { model: string; messages: { role: string; content: string }[] };
+      const summary = messages[0]?.content.includes('context summarization assistant');
+      const first = requests.length === 1;
+      const event = (fields: object) => `data: ${JSON.stringify({ id: 'pty-fixture',
+        object: 'chat.completion.chunk', created: 0, model, ...fields })}\n\n`;
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (summary) { summaryRequested = true; await releaseSummary.promise; }
+      const content = first ? seed : summary ? 'PTY fixture summary' : 'PTY fixture reply';
+      response.end(event({ choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }] }) +
+        event({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: first ? 22000 : 2, completion_tokens: 1, total_tokens: first ? 22001 : 3 } }) + 'data: [DONE]\n\n');
+    });
+    t.after(async () => {
+      releaseSummary.resolve(); server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const catalog = hostCatalog(`http://127.0.0.1:${address.port}/v1`);
+    for (const model of catalog.models) model.contextWindow = 32768;
+    await writeFile(installed.catalog, JSON.stringify(catalog));
+    const primer = installed.launch(folder);
+    primer.send('seed history');
+    await primer.see(seed.trimEnd());
+    await primer.quit();
+
+    const pty = installed.picker(folder);
+    await pty.see('› Untitled');
+    pty.send('\r');
+    await pty.see('you>');
+    const start = pty.output.length;
+    pty.send('reply after compaction\r');
+    await until(() => summaryRequested);
+    await until(() => pty.output.slice(start).includes(`${notice}\n`), 1500).catch(cause => {
+      throw new Error(`The PTY did not receive a plain notice during the held summary. Tail: ${JSON.stringify(pty.output.slice(-500))}`, { cause });
+    });
+    assert.equal(requests.length, 2, 'the reply is still blocked');
+    releaseSummary.resolve();
+    await pty.see('agent> PTY fixture reply\n', start);
+    await pty.see('you>', pty.output.indexOf('agent> PTY fixture reply', start));
+    pty.send('/quit\r');
+    assert.equal(await pty.exited, 0);
+    const tail = pty.output.slice(start);
+    assert.equal(tail.split(notice).length - 1, 1);
+    assert.ok(tail.indexOf(notice) < tail.indexOf('agent> PTY fixture reply'));
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every(request => !request.includes(notice)));
   });
 
 test('installed picker cancellation and missing terminals open no chat resources',
@@ -1417,102 +1686,140 @@ test('host-catalog: native Completions and SQLite preserve history across defaul
   }
 });
 
-for (const [mode, description] of [
-  ['off', 'reads directly by default'], ['on', 'reads through a script when enabled'], ['cancel', 'exits on SIGINT during a synchronous built-in'],
-] as const) {
-  test(`host-codemode: CLI ${description}`, { timeout: 15000 }, async () => {
-    const workspace = await mkdtemp(join(tmpdir(), `genu-codemode-${mode}-`));
-    const state = join(workspace, 'state');
-    const marker = `sample-marker-${mode}-4917`;
-    const tool = mode === 'off' ? 'read' : 'codemode';
-    const callId = `call_${tool}`;
-    const args = mode === 'off' ? { path: 'sample.txt' } : { code: mode === 'cancel' ? `
-      const haystack = "a".repeat(4_000_000);
-      const needle = "a".repeat(8_000) + "b";
-      return haystack.indexOf({ toString() {
-        void tools.read({ path: "sample.txt" });
-        return needle;
-      } });` : `
-      if (typeof models !== "undefined") throw new Error("models must be absent");
-      return "nested read: " + await tools.read({ path: "sample.txt" });` };
-    let requests = 0;
-    let modelFailure: unknown;
-    const server = createServer(async (request, response) => {
-      let finish = 'stop';
-      let delta: object;
-      try {
-        assert.equal(request.method, 'POST');
-        assert.equal(request.url, '/v1/chat/completions');
-        assert.equal(request.headers.authorization, 'Bearer genu-local-no-auth');
-        let text = '';
-        for await (const chunk of request) text += chunk;
-        const body = JSON.parse(text) as {
-          model: string;
-          tools: { type: string; function: { name: string; parameters: { properties?: { code?: { type: string } } } } }[];
-          messages: { role: string; content?: unknown; tool_call_id?: string;
-            tool_calls?: { id: string; function: { name: string } }[] }[];
-        };
-        assert.equal(body.model, 'model-a');
-        const declarations = body.tools.map(call => {
-          assert.equal(call.type, 'function');
-          return call.function.name;
-        }).sort();
-        ++requests;
-        assert.deepEqual(declarations, mode === 'off' ? ['bash', 'edit', 'read', 'write'] : ['bash', 'codemode', 'edit', 'read', 'write'],
-          `Codemode ${mode}: unexpected model tool declarations`);
-        if (mode !== 'off') {
-          const script = body.tools.find(call => call.function.name === 'codemode');
-          assert.equal(script?.function.parameters.properties?.code?.type, 'string');
-        }
-        const results = body.messages.filter(message => message.role === 'tool');
-        const calls = body.messages.flatMap(message => message.tool_calls ?? []);
-        if (requests === 1) {
-          assert.equal(text.includes(marker), false);
-          assert.deepEqual(results, []);
-          assert.deepEqual(calls, []);
-          const chunk = { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function',
-            function: { name: tool, arguments: JSON.stringify(args) } }] };
-          assert.equal(JSON.stringify(chunk).includes(marker), false);
-          delta = chunk;
-          finish = 'tool_calls';
-        } else {
-          assert.notEqual(mode, 'cancel', 'Unexpected provider request after the script dispatch.');
-          assert.equal(requests, 2);
-          assert.deepEqual(calls.map(call => [call.function.name, call.id]), [[tool, callId]]);
-          assert.deepEqual(results.map(result => result.tool_call_id), [callId]);
-          assert.equal(JSON.stringify(body.messages.filter(message => message.role !== 'tool')).includes(marker), false);
-          const content = results[0].content;
-          assert.equal(typeof content, 'string');
-          const read = (content as string).match(mode === 'on'
-            ? /^Script completed\n[\s\S]*?\nnested read: (\S+)\s*$/
-            : /^(\S+)\s*$/);
-          assert.equal(read?.[1], marker, `${tool} result: ${content}`);
-          delta = { role: 'assistant', content: `File says ${read![1]}` };
-        }
-      } catch (error) {
-        modelFailure ??= error;
-        // Finish the turn so a declaration assertion fails without a provider error or timeout.
-        delta = { role: 'assistant', content: 'Scripted adapter assertion failed.' };
+const directOffers = ['bash', 'edit', 'read', 'write'];
+const scriptOffers = ['bash', 'codemode', 'edit', 'read', 'write'];
+const readMarker = 'sample-marker-4917';
+const directRead = { name: 'read', args: { path: 'sample.txt' }, result: /^sample-marker-4917\s*$/ };
+const scriptRead = { name: 'codemode', args: { code: `
+  if (typeof models !== "undefined") throw new Error("models must be absent");
+  return "nested read: " + await tools.read({ path: "sample.txt" });` },
+  result: /^Script completed\n[\s\S]*?\nnested read: sample-marker-4917\s*$/ };
+type LaunchCall = { name: string; args: object; result?: RegExp };
+
+async function launchModel(t: TestContext, offers: string[], calls: readonly LaunchCall[] = []) {
+  let requests = 0, modelFailure: unknown;
+  const server = createServer(async (request, response) => {
+    const step = requests++;
+    let finish = 'stop';
+    let delta: object = { role: 'assistant', content: 'Loopback turn complete.' };
+    try {
+      assert.equal(request.method, 'POST');
+      assert.equal(request.url, '/v1/chat/completions');
+      assert.equal(request.headers.authorization, 'Bearer genu-local-no-auth');
+      let text = '';
+      for await (const chunk of request) text += chunk;
+      const body = JSON.parse(text) as {
+        model: string;
+        tools: { type: string; function: { name: string; parameters: { properties?: { code?: { type: string } } } } }[];
+        messages: { role: string; content?: unknown; tool_call_id?: string;
+          tool_calls?: { id: string; function: { name: string } }[] }[];
+      };
+      assert.equal(body.model, 'model-a');
+      const declarations = body.tools.map(call => {
+        assert.equal(call.type, 'function');
+        return call.function.name;
+      }).sort();
+      assert.deepEqual(declarations, offers, 'Unexpected model tool declarations');
+      if (offers.includes('codemode')) {
+        const script = body.tools.find(call => call.function.name === 'codemode');
+        assert.equal(script?.function.parameters.properties?.code?.type, 'string');
       }
-      const event = (delta: object, finish_reason: string | null) => `data: ${JSON.stringify({ id: 'test-owned',
-        object: 'chat.completion.chunk', created: 0, model: 'model-a', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.end(event(delta, null) + event({}, finish) + 'data: [DONE]\n\n');
+      const results = body.messages.filter(message => message.role === 'tool');
+      const prior = calls.slice(0, step);
+      assert.deepEqual(body.messages.flatMap(message => message.tool_calls ?? []).map(call => [call.function.name, call.id]),
+        prior.map((call, i) => [call.name, 'call_' + i]));
+      assert.deepEqual(results.map(result => result.tool_call_id), prior.map((_, i) => 'call_' + i));
+      assert.ok(!JSON.stringify(body.messages.filter(message => message.role !== 'tool')).includes(readMarker));
+      const expected = prior.at(-1)?.result;
+      if (step > 0) {
+        assert.ok(expected, 'Unexpected request after the last tool dispatch.');
+        const content = results.at(-1)?.content;
+        assert.ok(typeof content === 'string', 'Expected a text tool result');
+        assert.match(content, expected);
+      }
+      const call = calls[step];
+      if (call) {
+        delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + step, type: 'function',
+          function: { name: call.name, arguments: JSON.stringify(call.args) } }] };
+        finish = 'tool_calls';
+      }
+    } catch (error) {
+      // Finish the turn so an assertion fails without a provider retry or timeout.
+      modelFailure ??= error;
+    }
+    const event = (delta: object, finish_reason: string | null) => 'data: ' + JSON.stringify({ id: 'test-owned',
+      object: 'chat.completion.chunk', created: 0, model: 'model-a', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.end(event(delta, null) + event({}, finish) + 'data: [DONE]\n\n');
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return { catalog: hostCatalog('http://127.0.0.1:' + address.port + '/v1'), check(count: number) {
+    if (modelFailure) throw modelFailure;
+    assert.equal(requests, count);
+  } };
+}
+
+for (const kind of ['source', 'installed'] as const) {
+  test('launch/codemode: ' + kind, { skip: process.platform === 'win32', timeout: 20000 }, async t => {
+    const installed = await installedFixture(t);
+    const launch = kind === 'source' ? installed.launchSource : installed.launch;
+    for (const [name, setting, dotenv, enabled, calls] of [
+      ['unset', undefined, undefined, true, [directRead, scriptRead]],
+      ['0 overrides .env=1', '0', '1', false, [directRead]],
+      ['1 overrides .env=0', '1', '0', true, []],
+      ['empty', '', '1', false, []],
+      ['other', 'true', undefined, false, []],
+      ['caller .env=0', undefined, '0', kind === 'installed', []],
+    ] as const) {
+      await t.test(name, async st => {
+        const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+        const model = await launchModel(st, enabled ? scriptOffers : directOffers, calls);
+        await writeFile(installed.catalog, JSON.stringify(model.catalog));
+        await writeFile(join(workspace, 'sample.txt'), readMarker + '\n');
+        if (dotenv !== undefined) await writeFile(join(workspace, '.env'), 'GENU_CODEMODE=' + dotenv + '\n');
+        const host = launch(workspace, { TMPDIR: workspace, GENU_MODELS_FILE: installed.catalog,
+          CHAT_DATA_DIR: join(workspace, 'state'), GENU_CODEMODE: setting });
+        await host.see('you> ');
+        host.send('What does sample.txt say?');
+        await host.see('agent> Loopback turn complete.');
+        await host.see('you> ', host.stdout.indexOf('agent> Loopback turn complete.'));
+        await host.quit();
+        assert.equal(host.stderr, '');
+        model.check(calls.length + 1);
+      });
+    }
+
+    await t.test('quit before any script or model request', async st => {
+      const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+      const model = await launchModel(st, scriptOffers);
+      await writeFile(installed.catalog, JSON.stringify(model.catalog));
+      const host = launch(workspace, { TMPDIR: workspace, GENU_MODELS_FILE: installed.catalog, CHAT_DATA_DIR: join(workspace, 'state') });
+      await host.see('you> ');
+      await host.quit();
+      assert.equal(host.stderr, '');
+      model.check(0);
     });
 
-    try {
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const address = server.address();
-      assert.ok(address && typeof address === 'object');
-      await writeFile(join(workspace, 'models.json'), JSON.stringify(hostCatalog(`http://127.0.0.1:${address.port}/v1`)));
-      await writeFile(join(workspace, 'sample.txt'), `${marker}\n`);
-      if (mode !== 'off') await writeFile(join(workspace, '.env'), 'GENU_CODEMODE=1\n');
-      const flags = ['--no-env-file', '--no-install'];
-      if (mode === 'cancel') {
-        const preload = join(workspace, 'observe.mjs');
-        // The call is emitted inside indexOf's argument conversion, before its synchronous search.
-        await writeFile(preload, `import { writeSync } from 'node:fs';
+    await t.test('SIGINT exits during a synchronous script', async st => {
+      const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+      const model = await launchModel(st, scriptOffers, [{ name: 'codemode', args: { code: `
+        const haystack = "a".repeat(4_000_000);
+        const needle = "a".repeat(8_000) + "b";
+        return haystack.indexOf({ toString() {
+          void tools.read({ path: "sample.txt" });
+          return needle;
+        } });` } }]);
+      await writeFile(installed.catalog, JSON.stringify(model.catalog));
+      await writeFile(join(workspace, 'sample.txt'), readMarker + '\n');
+      // The call is emitted inside indexOf's argument conversion, before its synchronous search.
+      await writeFile(join(workspace, 'observe.mjs'), `import { writeSync } from 'node:fs';
 import { CodemodeSandbox } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-codemode'))};
 const { start, close } = CodemodeSandbox.prototype;
 CodemodeSandbox.prototype.start = function (code, options) {
@@ -1528,53 +1835,108 @@ CodemodeSandbox.prototype.close = async function () {
   writeSync(1, 'Sandbox closed\\n');
 };
 `);
-        flags.push(`--preload=${preload}`);
-      }
-      const child = spawn(process.execPath, [...flags, fileURLToPath(new URL('../src/chat.ts', import.meta.url))], {
-        cwd: workspace, env: { HOME: workspace, TMPDIR: workspace, GENU_MODELS_FILE: './models.json', CHAT_DATA_DIR: state, NO_COLOR: '1' },
+      const host = launch(workspace, { TMPDIR: workspace, GENU_MODELS_FILE: installed.catalog, CHAT_DATA_DIR: join(workspace, 'state'),
+        GENU_CODEMODE: '1', BUN_OPTIONS: '--preload=./observe.mjs' });
+      await host.see('you> ');
+      host.send('Read sample.txt in a script.');
+      await host.see('indexOf entered\n');
+      assert.ok(host.child.kill('SIGINT'));
+      const deadline = setTimeout(() => host.child.kill('SIGKILL'), 4000);
+      try { assert.deepEqual(await host.closed, [0, null], host.stdout + '\n' + host.stderr); }
+      finally { clearTimeout(deadline); }
+      assert.equal(host.stderr, '');
+      assert.match(host.stdout, /Script result: aborted\n[\s\S]*Sandbox closed\n/);
+      model.check(1);
+    });
+  });
+
+  test('launch/saved-filters: ' + kind, { skip: process.platform === 'win32', timeout: 20000 }, async t => {
+    const installed = await installedFixture(t);
+    const launch = kind === 'source' ? installed.launchSource : installed.launch;
+    const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+    const readTool = createReadTool();
+    const filteredOffers = ['bash', 'codemode', 'edit', 'write'];
+    for (const [name, choices, offers, calls] of [
+      ['exact extensions', { extensions: [{ name: 'coding-tools' }] }, directOffers, [directRead]],
+      ['remove extension', { extensions: { remove: [{ name: 'codemode' }] } }, directOffers, [directRead]],
+      ['modelTools hides direct read only', { modelTools: { remove: [readTool] } }, filteredOffers, [scriptRead]],
+      ['tools blocks both reads', { tools: { remove: [readTool] } }, filteredOffers,
+        [{ ...scriptRead, result: /^Script failed\n[\s\S]*tools\.read does not exist\.[\s\S]*No tool calls were made\.$/ }]],
+    ] as const) {
+      await t.test(name, async st => {
+        const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+        const state = kind === 'source' ? join(workspace, 'state') : installed.stateDir(workspace);
+        await mkdir(state, { recursive: true });
+        const model = await launchModel(st, offers, calls);
+        await writeFile(installed.catalog, JSON.stringify(model.catalog));
+        await writeFile(join(workspace, 'sample.txt'), readMarker + '\n');
+        const harness = await Harness.open(await openNodeSqliteStorage(join(state, 'state.sqlite')), fixture(), ctx);
+        try { await harness.root(ctx, { agent: { ...choices, cwd: workspace, model: model.catalog.default } }); }
+        finally { await harness.close(ctx); }
+        const host = launch(workspace, { TMPDIR: workspace, GENU_MODELS_FILE: installed.catalog, CHAT_DATA_DIR: state });
+        await host.see('you> ');
+        host.send('What does sample.txt say?');
+        await host.see('agent> Loopback turn complete.');
+        await host.see('you> ', host.stdout.indexOf('agent> Loopback turn complete.'));
+        await host.quit();
+        assert.equal(host.stderr, '');
+        model.check(calls.length + 1);
       });
-      let stdout = '', stderr = '';
-      child.stdout.on('data', chunk => { stdout += chunk; });
-      child.stderr.on('data', chunk => { stderr += chunk; });
-      const closed = once(child, 'close');
-      try {
-        child.stdin.write('What does sample.txt say?\n');
-        const ready = mode === 'cancel' ? () => stdout.includes('indexOf entered\n') : () => stdout.split('you>').length >= 3;
-        await until(() => ready() || child.exitCode !== null || child.signalCode !== null, 8000);
-        assert.ok(ready(), `Codemode ${mode} did not reach ${mode === 'cancel' ? 'indexOf' : 'the next prompt'}: ${stdout}\n${stderr}`);
-        assert.equal(child.exitCode, null);
-        assert.equal(child.signalCode, null);
-        const stop = mode === 'cancel' ? 'SIGINT' : '/quit';
-        if (mode === 'cancel') assert.ok(child.kill('SIGINT'));
-        else child.stdin.write('/quit\n');
-        let expired = false;
-        const deadline = setTimeout(() => { expired = true; child.kill('SIGKILL'); }, 4000);
-        try {
-          const status = await closed;
-          assert.equal(expired, false, `Codemode ${mode} needed a deadline kill after ${stop} (status ${JSON.stringify(status)}): ${stdout}\n${stderr}`);
-          assert.deepEqual(status, [0, null], `Codemode ${mode} did not exit cleanly after ${stop}: ${stdout}\n${stderr}`);
-        } finally { clearTimeout(deadline); }
-        assert.equal(stderr, '');
-        if (modelFailure) throw modelFailure;
-        if (mode === 'cancel') {
-          assert.match(stdout, /Script result: aborted\n[\s\S]*Sandbox closed\n/);
-          assert.equal(requests, 1);
-        } else {
-          assert.equal(requests, 2);
-          assert.ok(stdout.includes(`agent> File says ${marker}`), stdout);
-          assert.ok(existsSync(join(state, 'state.sqlite')));
-        }
-      } finally {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        await closed;
-      }
-    } finally {
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      await rm(workspace, { recursive: true, force: true });
     }
+
+    await t.test('opt-out rejects an explicit unavailable tool before recovery', async st => {
+      const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+      const state = kind === 'source' ? join(workspace, 'state') : installed.stateDir(workspace);
+      const file = join(state, 'state.sqlite');
+      const model = await launchModel(st, directOffers);
+      await writeFile(installed.catalog, JSON.stringify(model.catalog));
+      await crashRecoveryFixture(state, workspace, installed.home, 'crash');
+      async function readSaved(prepare = false) {
+        const storage = await openNodeSqliteStorage(file);
+        const harness = await Harness.open(storage, fixture(), ctx);
+        try {
+          if (prepare) {
+            const root = await harness.root(ctx);
+            const savedScriptTool = defineTool({ name: 'codemode', description: 'Saved script tool name', parameters: Type.Object({}),
+              async execute() { throw new Error('The saved tool is not registered in this fixture.'); } });
+            await root.configure({ model: model.catalog.default, tools: [readTool, savedScriptTool] }, ctx);
+          }
+          return { agent: await harness.snapshot(AgentDoc, rootId, ctx), work: await harness.inspect(ctx),
+            entries: (await storage.scanEntries({ conversationId: rootId }, 32, undefined, ctx)).items };
+        } finally { await harness.close(ctx); }
+      }
+      const before = await readSaved(true);
+      assert.deepEqual(before.agent?.tools, ['read', 'codemode']);
+      assert.ok(before.work.submissions.some(receipt => receipt.status === 'placed'));
+      const host = launch(workspace, { TMPDIR: workspace, GENU_MODELS_FILE: installed.catalog, CHAT_DATA_DIR: state, GENU_CODEMODE: '0' });
+      assert.deepEqual(await host.closed, [1, null], host.stdout + '\n' + host.stderr);
+      assert.equal(host.stdout, '');
+      assert.equal(host.stderr, kind === 'source'
+        ? 'Conversation 1: a saved tool is not installed.\ngenu failed (1 operation/cleanup error). No input was automatically resubmitted.\n'
+        : 'Genu could not finish the chat session. Run genu --help. No input was automatically resubmitted.\n');
+      model.check(0);
+      assert.deepEqual(await readSaved(), before, 'Validation must leave saved tool choices and pending work intact.');
+    });
   });
 }
+
+test('launch/codemode: shell discovery does not open Host', { skip: process.platform === 'win32' }, async t => {
+  const installed = await installedFixture(t);
+  const workspace = await mkdtemp(join(installed.directory, 'workspace-'));
+  const env = { GENU_MODELS_FILE: './missing-catalog.json', TMPDIR: workspace };
+  const help = installed.launch(workspace, env, '--help');
+  assert.deepEqual(await help.closed, [0, null], help.stderr);
+  assert.match(help.stdout, /^Usage: genu\n/);
+  const search = installed.launch(workspace, env, 'chats', 'missing reply');
+  assert.deepEqual(await search.closed, [0, null], search.stderr);
+  assert.match(search.stdout, /^No matching chats in this workspace\./);
+  const picker = installed.picker(workspace, env);
+  await picker.see('No matching chats.');
+  picker.send('\x1b');
+  await picker.see('No chat opened.');
+  assert.equal(await picker.exited, 0);
+  assert.equal(existsSync(installed.root), false);
+});
 
 test('host-cwd-alias: real bootstrap preserves canonical cwd and rejects a different directory', { timeout: 12000 }, async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'genu-bootstrap-alias-')));

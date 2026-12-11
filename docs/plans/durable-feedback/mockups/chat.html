@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Genu terminal chat | Durable feedback mockup</title>
+  <style>
+    :root { color-scheme: dark; background: #11151b; color: #ebeff5; }
+    main { max-width: 44rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+    pre { padding: 1rem; background: #1b222d; font: 1rem/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+    .warning { color: #ffd58a; }
+    .status { color: #cbd1db; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Genu terminal chat</h1>
+    <p>Three examples from the terminal. The headings and notes are not part of the terminal.</p>
+
+    <h2>Reopen an unfinished chat</h2>
+    <pre>~/work/atlas $ genu
+conversation&gt; 1: Getting started (current)
+Workspace: ~/work/atlas
+Model: local/model-a
+<span class="warning">A tool call was interrupted. Genu cannot confirm what changed.</span>
+agent&gt; I can still explain how to start Atlas.
+
+you&gt;</pre>
+
+    <h2>Opening an unfinished chat fails</h2>
+    <pre><span class="warning">A tool call was interrupted. Genu cannot confirm what changed.</span>
+Genu could not finish the chat session. Run genu --help. No input was automatically resubmitted.</pre>
+    <p>Genu still exits with its existing failure status. If Genu already showed the warning, it does not repeat it here.</p>
+
+    <h2>Wait for a reply</h2>
+    <pre>you&gt; What should I try next?
+<span class="status">Summarizing older messages before replying.</span>
+agent&gt; Try running the tests again.
+
+you&gt;</pre>
+    <p>The notice stays on screen but is not saved in the chat. Codemode adds no message.</p>
+  </main>
+</body>
+</html>

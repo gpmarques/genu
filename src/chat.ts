@@ -9,7 +9,8 @@ import type { Context } from '@earendil-works/chord';
 import type { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import type { AgentChange, Storage } from '@earendil-works/pi-durable';
 import type { Model, Models } from '@earendil-works/pi-ai';
-import type { Application } from './application.ts';
+import type { Application, StartupWarningKey } from './application.ts';
+import type { StartupWarningOutput } from './terminal.ts';
 
 type BuiltinProvider = 'openai' | 'anthropic' | 'openrouter';
 type ProviderBinding = { id: string; apiKeyEnv: string | null; baseUrlEnv?: string };
@@ -209,6 +210,23 @@ export async function runHost(installation?: { home: string; choice?: ResumeChoi
   let applicationDiagnostic: ((error: unknown, installed?: boolean) => string | undefined) | undefined;
   let release: (() => void) | undefined;
   const errors: unknown[] = [];
+  let terminalModule: typeof import('./terminal.ts') | undefined;
+  let confirmed: StartupWarningKey | undefined;
+  let opening: 'pending' | 'failed' | 'discarded' = 'pending';
+  const startupWarning: StartupWarningOutput = {
+    handedOff(key) {
+      if (confirmed?.conversationId === key.conversationId && confirmed.firstInput === key.firstInput) confirmed = undefined;
+    },
+    endOpening(outcome) {
+      opening = outcome;
+      if (outcome === 'discarded') confirmed = undefined;
+    },
+  };
+  function writeStartupDiagnostic(message: string) {
+    const prefix = opening === 'failed' && confirmed && terminalModule ? `${terminalModule.STARTUP_INTERRUPTION_WARNING}\n` : '';
+    confirmed = undefined;
+    process.stderr.write(`${prefix}${message}\n`);
+  }
   try {
     if (process.versions.bun !== '1.4.4') {
       process.stderr.write('genu requires Bun 1.4.4.\n');
@@ -240,11 +258,11 @@ export async function runHost(installation?: { home: string; choice?: ResumeChoi
       const applicationModule = await import('./application.ts');
       const { openApplication } = applicationModule;
       applicationDiagnostic = applicationModule.applicationDiagnostic;
-      const { runTerminal } = await import('./terminal.ts');
+      terminalModule = await import('./terminal.ts');
       context = BACKGROUND_CONTEXT;
       const registry = createRegistry();
       registry.install(CodingTools);
-      if (process.env.GENU_CODEMODE === '1') {
+      if ((process.env.GENU_CODEMODE ?? '1') === '1') {
         const { CodemodeSandbox } = await import('@earendil-works/pi-codemode');
         const { createCodemodeExtension } = await import('@earendil-works/pi-durable/codemode');
         sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
@@ -280,7 +298,14 @@ export async function runHost(installation?: { home: string; choice?: ResumeChoi
       }
       storage = await openNodeSqliteStorage(file);
       transferred = true;
-      application = await openApplication({ models, registry, storage, agent, installed }, context);
+      try {
+        application = await openApplication({ models, registry, storage, agent, installed,
+          onStartupInterruption(key) { if (opening === 'pending') confirmed = key; },
+        }, context);
+      } catch (error) {
+        startupWarning.endOpening('failed');
+        throw error;
+      }
       const terminal = withCancel(context);
       const owned = application;
       let stopping: Promise<void> | undefined;
@@ -293,8 +318,8 @@ export async function runHost(installation?: { home: string; choice?: ResumeChoi
         terminal.cancel();
         startClose();
       });
-      try { await runTerminal(owned, { input: process.stdin, output: process.stdout }, terminal.context, startClose,
-        installed ? launchCwd : undefined); }
+      try { await terminalModule.runTerminal(owned, { input: process.stdin, output: process.stdout }, terminal.context, startClose,
+        installed ? launchCwd : undefined, startupWarning); }
       finally {
         terminal.cancel();
         startClose();
@@ -320,14 +345,14 @@ export async function runHost(installation?: { home: string; choice?: ResumeChoi
       const message = missingDependency ? 'Genu could not find its installed files. Repeat the install steps in the Genu README.' :
         error instanceof ConfigurationFailure ? setupMessage : error instanceof InstalledFailure || error instanceof UnsafeStore ? error.message :
         applicationDiagnostic?.(error, true) ?? 'Genu could not finish the chat session. Run genu --help. No input was automatically resubmitted.';
-      process.stderr.write(`${message}\n`);
+      writeStartupDiagnostic(message);
     } else {
       for (const error of errors) {
         const message = error instanceof ConfigurationFailure ? error.message : applicationDiagnostic?.(error);
-        if (message) process.stderr.write(`${message}\n`);
+        if (message) writeStartupDiagnostic(message);
       }
       // Native/provider error messages can contain request credentials. Do not print them.
-      process.stderr.write(`genu failed (${errors.length} operation/cleanup error${errors.length === 1 ? '' : 's'}). No input was automatically resubmitted.\n`);
+      writeStartupDiagnostic(`genu failed (${errors.length} operation/cleanup error${errors.length === 1 ? '' : 's'}). No input was automatically resubmitted.`);
     }
   }
   const status = errors.length ? 1 : 0;

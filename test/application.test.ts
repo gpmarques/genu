@@ -5,15 +5,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
 import { BACKGROUND_CONTEXT as ctx, withCancel, createContextKey, withContextValue, awaitWithContext } from '@earendil-works/chord/context';
-import { MemoryStorage, ConversationBusy, defineExtension, defineTool, defineDoc, defineTask, Harness, LiveDoc, AgentDoc } from '@earendil-works/pi-durable';
+import { MemoryStorage, ConversationBusy, defineExtension, defineTool, defineDoc, defineTask, Harness, LiveDoc, AgentDoc, StorageRequestError, ToolResultEntry } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { Type } from '@earendil-works/pi-ai';
 import type { Context } from '@earendil-works/chord';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { openApplication, isManagementFailure, type Application, type Input, type View } from '../src/application.ts';
+import { runTerminal } from '../src/terminal.ts';
 import { fixture, until, isRecordedEvent, type FixtureOptions, type FixtureStep, type RecordedEvent } from './fixtures/provider.ts';
-import { ROOT_CONVERSATION_ID as rootId, type JsonObject, type ConversationId, type SubmissionId, type SettledSubmissionRecord, type Conversation } from '@earendil-works/pi-durable';
+import { ROOT_CONVERSATION_ID as rootId, type JsonObject, type ConversationId, type EntryId, type SubmissionId, type SettledSubmissionRecord, type Conversation, type LiveState } from '@earendil-works/pi-durable';
 
 function hasFailureDetails(error: unknown): error is {code: unknown; requestId?: unknown; submissionId?: unknown; cause?: unknown} {
   return error !== null && typeof error === 'object' && 'code' in error;
@@ -145,6 +148,188 @@ test('successive-identical-answers-delayed-final', { timeout: 15000 }, async t =
   assert.equal(bViews.findLast(view => view.completed)!.completed!.taskId, bResult.answer!.taskId);
 });
 
+test('compaction/identity-and-freshness: native retries, folded gaps, and cached receipt delivery', { timeout: 15000 }, async t => {
+  const releases = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+  const backgroundReply = Promise.withResolvers<void>();
+  t.after(() => { releases.forEach(gate => gate.resolve()); backgroundReply.resolve(); });
+  const nativeWaits: NonNullable<LiveState['compactions']>[number][] = [];
+  let harness!: Harness, onlyCompactions = false, summary = 0;
+  const original = Harness.open;
+  t.mock.method(Harness, 'open', async (...[storage, options, context]: Parameters<typeof original>) => {
+    harness = await original(storage, { ...options, settings: {
+      compaction: { reserveTokens: 15360, keepRecentTokens: 64, backgroundTokens: 800 },
+      retry: { baseDelayMs: 20, maxRetries: 1 },
+    } }, context);
+    const get = harness.conversation.bind(harness);
+    harness.conversation = async (...args) => {
+      const chat = await get(...args);
+      if (chat?.id === rootId) {
+        const watch = chat.watch.bind(chat);
+        chat.watch = async context => {
+          const handle = await watch(context), start = handle.start.bind(handle);
+          handle.start = listener => start(async (...update) => {
+            const waits = (update[0].docs['pi.live'] as LiveState | undefined)?.compactions ?? [];
+            if (onlyCompactions && !waits.length) return;
+            await listener(...update);
+            nativeWaits.push(...waits);
+          });
+          return handle;
+        };
+      }
+      return chat;
+    };
+    return harness;
+  });
+  const { app, native, storage } = await open(t, { reply: request => {
+    if (JSON.stringify(request.context.messages[0]).includes('context summarization assistant')) {
+      const attempt = summary++;
+      return [attempt === 0 ? { error: '429 rate limit', gate: releases[attempt].promise } :
+        { text: 'Fixture summary', gate: releases[attempt].promise }];
+    }
+    const background = JSON.stringify(request.context.messages.at(-1)).includes('background probe');
+    return [background ? { text: 'Background reply ' + 'word '.repeat(70), gate: backgroundReply.promise } : { text: 'Fixture reply' }];
+  } });
+  const views: View[] = [], otherViews: View[] = [];
+  const client = await app.attach(rootId, view => views.push(view), ctx);
+  const launcher = await app.attach(rootId, () => {}, ctx);
+  const other = await launcher.create('Other', view => otherViews.push(view), ctx);
+  const chat = (await harness.conversation(rootId, ctx))!;
+  await client.submit(input('seed'), ctx);
+  onlyCompactions = true; // Model a folded watch: only actual compaction frames reach the Client.
+  const first = client.submit(input('first ' + 'word '.repeat(1100)), ctx);
+  await until(() => summary === 1 && nativeWaits.some(wait => wait.blocking));
+  const firstId = nativeWaits.find(wait => wait.blocking)!.taskId;
+  assert.deepEqual(views.at(-1)?.blockingCompactions, [firstId]);
+  releases[0].resolve();
+  await until(() => summary === 2 && nativeWaits.some(wait => wait.taskId === firstId && wait.attempt === 2));
+  assert.deepEqual(views.at(-1)?.blockingCompactions, [firstId]);
+  releases[1].resolve();
+  assert.equal((await first).receipt.status, 'done');
+  assert.equal(views.at(-1)?.blockingCompactions, undefined, 'receipt delivery cannot reuse wait IDs from its cached frame');
+
+  const second = client.submit(input('second ' + 'word '.repeat(1100)), ctx);
+  await until(() => summary === 3 && nativeWaits.some(wait => wait.blocking && wait.taskId !== firstId));
+  const secondId = nativeWaits.find(wait => wait.blocking && wait.taskId !== firstId)!.taskId;
+  assert.deepEqual(views.at(-1)?.blockingCompactions, [secondId]);
+  assert.equal((await other.submit(input('another chat'), ctx)).receipt.status, 'done');
+  assert.ok(otherViews.every(view => !view.blockingCompactions));
+  releases[2].resolve();
+  assert.equal((await second).receipt.status, 'done');
+
+  const background = client.submit(input('background probe ' + 'word '.repeat(280)), ctx);
+  await until(() => summary === 4 && nativeWaits.some(wait => !wait.blocking && wait.reason === 'threshold'));
+  assert.equal(views.at(-1)?.blockingCompactions, undefined);
+  releases[3].resolve(); backgroundReply.resolve();
+  assert.equal((await background).receipt.status, 'done');
+  await harness.waitForTask(nativeWaits.find(wait => !wait.blocking && wait.reason === 'threshold')!.taskId, ctx);
+  const manualId = await chat.compact(undefined, ctx);
+  await until(() => summary === 5 && nativeWaits.some(wait => wait.taskId === manualId));
+  assert.equal(views.at(-1)?.blockingCompactions, undefined);
+  releases[4].resolve();
+  await harness.waitForTask(manualId, ctx);
+  const entries = (await storage.scanEntries({ conversationId: rootId }, 64, undefined, ctx)).items;
+  assert.ok(entries.some(entry => entry.kind === 'pi.compaction'));
+  assert.doesNotMatch(JSON.stringify([entries, native.requests]), /Summarizing older messages before replying/);
+});
+
+test('compaction/identity-and-freshness: active attach sees a wait that stale staging and late watch miss', { timeout: 15000 }, async t => {
+  const storage = new MemoryStorage(), scan = storage.scanSubmissions.bind(storage);
+  const staged = createContextKey<boolean>('stale staging');
+  const late = createContextKey<boolean>('late watch');
+  const afterScan = createContextKey<boolean>('active watch after scan');
+  const releaseSummary = Promise.withResolvers<void>(), releaseNext = Promise.withResolvers<void>();
+  const allowStage = Promise.withResolvers<void>(), allowLate = Promise.withResolvers<void>();
+  const activePlaced = Promise.withResolvers<SubmissionId>(), allowActive = Promise.withResolvers<void>();
+  t.after(() => { releaseSummary.resolve(); releaseNext.resolve(); allowStage.resolve(); allowLate.resolve(); allowActive.resolve(); });
+  const stagedPlaced = Promise.withResolvers<void>(), lateFrame = Promise.withResolvers<void>(), lateDelivered = Promise.withResolvers<void>();
+  let blockingInput: SubmissionId | undefined;
+  storage.scanSubmissions = async (...args) => {
+    const page = await scan(...args);
+    if (args[3].value(staged) && page.items.some(receipt => receipt.status === 'placed')) {
+      stagedPlaced.resolve(); await allowStage.promise;
+    }
+    if (args[3].value(afterScan) && blockingInput !== undefined && page.items.some(receipt =>
+      receipt.type === 'input' && receipt.id === blockingInput && receipt.status === 'placed')) {
+      activePlaced.resolve(blockingInput); await allowActive.promise;
+    }
+    return page;
+  };
+  let harness!: Harness;
+  const original = Harness.open;
+  t.mock.method(Harness, 'open', async (...[storage, options, context]: Parameters<typeof original>) => {
+    harness = await original(storage, { ...options, settings: {
+      compaction: { reserveTokens: 15360, keepRecentTokens: 64, backgroundTokens: 0 },
+    } }, context);
+    const get = harness.conversation.bind(harness);
+    harness.conversation = async (...args) => {
+      const chat = await get(...args);
+      if (!chat) return;
+      const watch = chat.watch.bind(chat);
+      chat.watch = async context => {
+        const handle = await watch(context), start = handle.start.bind(handle);
+        if (context.value(staged)) handle.start = listener => start(async (...update) => {
+          if ((update[0].docs['pi.live'] as LiveState | undefined)?.compactions?.some(wait => wait.blocking)) await listener(...update);
+        });
+        if (context.value(late)) handle.start = listener => start(async (...update) => {
+          if (!(update[0].docs['pi.live'] as LiveState | undefined)?.compactions?.some(wait => wait.blocking)) return;
+          lateFrame.resolve(); await allowLate.promise;
+          await listener(...update); lateDelivered.resolve();
+        });
+        if (context.value(afterScan)) handle.start = listener => start(async (...update) => {
+          const live = update[0].docs['pi.live'] as LiveState | undefined;
+          blockingInput = live?.compactions?.some(wait => wait.blocking) ? live.run?.inputs[0] : undefined;
+          await listener(...update);
+        });
+        return handle;
+      };
+      return chat;
+    };
+    return harness;
+  });
+  const { app, native } = await open(t, { reply: (_request, n) => n === 2
+    ? [{ text: 'Held summary', gate: releaseSummary.promise }]
+    : [{ text: 'Fixture reply', gate: n === 4 ? releaseNext.promise : undefined }] }, storage);
+  const lateViews: View[] = [], stagedViews: View[] = [], joinedViews: View[] = [], activeViews: View[] = [];
+  const client = await app.attach(rootId, view => lateViews.push(view), withContextValue(late, true, ctx));
+  await client.submit(input('seed'), ctx);
+  await app.attach(rootId, view => activeViews.push(view), withContextValue(afterScan, true, ctx));
+  const work = client.submit(input('second ' + 'word '.repeat(1100)), ctx);
+  await lateFrame.promise;
+  const activeInput = await activePlaced.promise;
+  await until(() => native.requests.length === 2);
+  const current = await harness.snapshot(LiveDoc, rootId, ctx);
+  const wait = current?.compactions?.find(wait => wait.blocking);
+  assert.ok(wait);
+  const join = app.attach(rootId, view => stagedViews.push(view), withContextValue(staged, true, ctx));
+  await stagedPlaced.promise;
+  assert.equal(stagedViews.length, 0);
+  const joined = await app.attach(rootId, view => joinedViews.push(view), ctx);
+  assert.deepEqual(joinedViews[0].blockingCompactions, [wait.taskId]);
+  releaseSummary.resolve();
+  const settled = await (await harness.submission(activeInput, ctx))!.wait(ctx);
+  assert.equal(settled.status, 'done');
+  const finished = await work;
+  assert.deepEqual(finished.receipt, settled);
+  assert.equal(finished.answer?.text, 'Fixture reply');
+  allowActive.resolve();
+  await until(() => activeViews.some(view => view.completed?.entryId === finished.answer!.entryId));
+  assert.deepEqual(activeViews.at(-1)?.completed, finished.answer);
+  assert.ok(activeViews.every(view => !view.blockingCompactions), 'the placed page must not announce a wait after native settlement');
+  const next = joined.submit(input('different run'), ctx);
+  await until(() => native.requests.length === 4);
+  const nextInput = (await harness.snapshot(LiveDoc, rootId, ctx))?.run?.inputs[0];
+  assert.ok(nextInput && nextInput !== finished.receipt.id);
+  allowStage.resolve(); allowLate.resolve();
+  await Promise.all([join, lateDelivered.promise]);
+  assert.equal(stagedViews[0].initial, true);
+  assert.equal(stagedViews[0].pending, true, 'the cached initial view still looks busy');
+  assert.ok(stagedViews.every(view => !view.blockingCompactions));
+  assert.ok(lateViews.every(view => !view.blockingCompactions));
+  assert.equal(lateViews.at(-1)?.completed?.text, 'Fixture reply');
+  releaseNext.resolve();
+  assert.equal((await next).receipt.status, 'done');
+});
+
 test('nonfinal-tool-rounds-and-delayed-final', { timeout: 15000 }, async t => {
   const noop = defineTool({ name: 'finish_fixture', description: 'Fixture only', parameters: Type.Object({}),
     execute: async () => ({ output: [{ type: 'text', text: 'done' }], control: { terminate: true } }) });
@@ -245,6 +430,331 @@ test('sqlite-reopen-and-failures: confirmed process exit before close/crash reco
   assert.ok(missingCwd.stage === 'expected-open-failure');
   assert.equal(missingCwd.code, 'ENOENT');
 });
+
+async function crashToolHost(directory: string, mode: `crash-tool-${'intent' | 'result' | 'handoff' | 'reset'}`) {
+  const child = fork(new URL('./fixtures/reopen.ts', import.meta.url), [directory, mode], { silent: true, execArgv: ['--config=/dev/null', '--no-env-file', '--no-install'] });
+  let stderr = '', reached = false;
+  child.stderr!.on('data', data => { stderr += data; });
+  child.on('message', message => { if (isRecordedEvent(message) && message.stage === 'partial') reached = true; });
+  const ended = once(child, 'exit');
+  try {
+    await until(() => reached || child.exitCode !== null || child.signalCode !== null);
+    assert.ok(reached, stderr);
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await ended; }
+  assert.equal(child.signalCode, 'SIGKILL');
+}
+
+for (const timing of ['after-intent', 'after-result', 'unreadable', 'corrupt-terminal-task'] as const) {
+  test(`recovery/interruption: ${timing} preserves the original receipt`, { timeout: 15000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'genu-crashed-tool-'));
+    let app: Application | undefined;
+    t.after(async () => { await app?.close(ctx); await rm(directory, { recursive: true, force: true }); });
+    await crashToolHost(directory, 'crash-tool-intent');
+    const savedResult = timing === 'after-result' || timing === 'corrupt-terminal-task';
+    if (savedResult) await crashToolHost(directory, 'crash-tool-result');
+    const file = join(directory, 'state.sqlite');
+    const storage = await openNodeSqliteStorage(file);
+    const receipts = () => storage.scanSubmissions({ conversationId: rootId }, 16, undefined, ctx).then(page => page.items);
+    const entries = () => storage.scanEntries({ conversationId: rootId }, 32, undefined, ctx).then(page => page.items);
+    const interruptions = async () => (await entries()).filter(entry => ToolResultEntry.is(entry) &&
+      entry.data.diagnostics.some(({ code }) => code === 'interrupted'));
+    const [original] = await receipts();
+    assert.ok(original.status === 'placed' && original.type === 'input');
+    assert.equal(original.requestId, 'original-tool-input');
+    const [saved] = await interruptions();
+    assert.equal(!!saved, savedResult);
+    if (saved) {
+      const id = saved.byTaskId;
+      assert.ok(id);
+      const writer = await storage.task(id, ctx);
+      assert.ok(writer?.state.status === 'terminal' && writer.state.outcome.status === 'failed');
+      if (timing === 'corrupt-terminal-task') {
+        // Only the historical tool record is corrupt. The scheduler no longer needs it.
+        const db = new DatabaseSync(file);
+        try {
+          db.exec('PRAGMA ignore_check_constraints = ON');
+          assert.equal(db.prepare("UPDATE tasks SET record = '{' WHERE id = ? AND status = 'terminal'").run(id).changes, 1);
+        } finally { db.close(); }
+        await assert.rejects(storage.task(id, ctx), SyntaxError);
+      } else {
+        // Keep the native result, but store its settled task as the pin's legacy model-only record.
+        const current = writer.input as { assistant: number; callId: string };
+        await storage.commit([{ type: 'task', value: { ...writer, version: 1, memos: undefined,
+          input: { assistant: current.assistant, callId: current.callId },
+          state: { status: 'terminal', outcome: { ...writer.state.outcome, result: { entryId: saved.id } } },
+        } }], ctx);
+      }
+    }
+    let unreadable: number | undefined, reads = 0;
+    if (timing === 'unreadable') {
+      const commit = storage.commit.bind(storage), get = storage.entry.bind(storage);
+      storage.commit = async (writes, context) => {
+        const seq = await commit(writes, context);
+        for (const write of writes) if (write.type === 'entry' && ToolResultEntry.is(write.value) &&
+          write.value.data.diagnostics.some(({ code }) => code === 'interrupted')) unreadable = write.value.id;
+        return seq;
+      };
+      storage.entry = async (id: EntryId | ConversationId, target: Context | EntryId, context?: Context) => {
+        if (typeof target === 'number') return get(id as ConversationId, target, context!);
+        if (id === unreadable) { reads++; throw new StorageRequestError('Fixture optional result is unreadable.'); }
+        return get(id as EntryId, target);
+      };
+    }
+    let executions = 0;
+    const unsafe = defineTool({ name: 'fixture_unsafe', description: 'Must not replay', parameters: Type.Object({}), replay: 'unsafe',
+      async execute() { executions++; return { output: [] }; } });
+    const native = fixture({ extensions: [defineExtension({ name: 'fixture-tool-crash', tools: [unsafe] })],
+      reply: () => [{ text: 'Recovered original answer' }] });
+    const pausedTail = Math.max(...(await entries()).map(entry => entry.id));
+    const ranges: [number | undefined, number | undefined][] = [];
+    const scan = storage.scanEntries.bind(storage);
+    storage.scanEntries = async (...args) => {
+      const [query] = args;
+      if (query.order === 'ascending' && query.conversationId === rootId) ranges.push([query.minEntryId, query.maxEntryId]);
+      return scan(...args);
+    };
+    app = await openApplication({ ...native, storage }, ctx);
+    assert.deepEqual(ranges, [[original.entry, pausedTail]], 'one scan is bounded by the original placement and paused tail');
+    const views: View[] = [];
+    const client = await app.attach(rootId, view => views.push(view), ctx);
+    await until(() => views.some(view => !view.pending && view.completed?.text === 'Recovered original answer'));
+    const settled = views.find(view => !view.pending && view.completed?.text === 'Recovered original answer')!;
+    const [receipt] = await receipts();
+    assert.equal((await receipts()).length, 1);
+    assert.equal(receipt.status, 'done');
+    assert.equal(receipt.id, original.id);
+    assert.equal(receipt.answer, settled.completed!.entryId);
+    const [result] = await interruptions();
+    assert.ok(result.byTaskId);
+    assert.equal((await interruptions()).length, 1);
+    if (saved) assert.equal(result.id, saved.id);
+    if (timing !== 'corrupt-terminal-task') {
+      const writer = await storage.task(result.byTaskId, ctx);
+      assert.equal(writer?.conversationId, rootId);
+      assert.equal(writer?.state.outcome?.status, 'failed');
+      assert.deepEqual(writer?.state.outcome?.result, { ...(saved ? {} : { kind: 'model' }), entryId: result.id });
+    }
+    assert.equal(executions, 0);
+    assert.equal(native.requests.length, 1);
+    assert.doesNotMatch(JSON.stringify(native.requests[0].context), /Genu cannot confirm/);
+    assert.doesNotMatch(JSON.stringify(await entries()), /Genu cannot confirm/);
+    const firstAnswer = views.findIndex(view => view.response?.text === 'Recovered original answer' || view.completed?.text === 'Recovered original answer');
+    assert.ok(firstAnswer >= 0);
+    if (timing === 'unreadable') assert.equal(reads, 1, 'the optional result read is not tried again');
+    if (timing === 'unreadable' || timing === 'corrupt-terminal-task') {
+      assert.ok(views.every(view => view.recoveredInterruption === undefined && !view.problem));
+    } else {
+      assert.equal(views[firstAnswer].recoveredInterruption, original.id,
+        'the first recovered reply view must carry the warning identity');
+    }
+    await client.detach();
+  });
+}
+
+for (const mode of ['handoff', 'reset'] as const) {
+  test(`recovery/order-and-scope: folded ${mode} checks the ${mode === 'handoff' ? 'watch' : 'receipt'} first`, { timeout: 10000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'genu-folded-interruption-'));
+    const cut = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), streamed = Promise.withResolvers<void>();
+    let app: Application | undefined;
+    t.after(async () => { release.resolve(); streamed.resolve(); await app?.close(ctx); await rm(directory, { recursive: true, force: true }); });
+    await crashToolHost(directory, `crash-tool-${mode}`);
+    const storage = await openNodeSqliteStorage(join(directory, 'state.sqlite'));
+    const receipts = () => storage.scanSubmissions({ conversationId: rootId }, 16, undefined, ctx).then(page => page.items);
+    const original = (await receipts()).find(record => record.requestId === 'original-tool-input')!;
+    assert.equal(original.status, 'placed');
+    if (mode === 'reset') assert.ok((await receipts()).some(record => record.type === 'write' && record.status === 'queued'));
+    const open = Harness.open;
+    let folded = false;
+    t.mock.method(Harness, 'open', async (...args: Parameters<typeof open>) => {
+      const harness = await open(...args);
+      const getConversation = harness.conversation.bind(harness), getSubmission = harness.submission.bind(harness);
+      if (mode === 'handoff') harness.submission = async (...args) => {
+        const handle = await getSubmission(...args);
+        if (handle?.id === original.id) {
+          const wait = handle.wait.bind(handle);
+          handle.wait = async context => { const receipt = await wait(context); await release.promise; return receipt; };
+        }
+        return handle;
+      };
+      harness.conversation = async (...args) => {
+        const conversation = await getConversation(...args);
+        if (!conversation) return;
+        const watch = conversation.watch.bind(conversation);
+        conversation.watch = async context => {
+          const handle = await watch(context), start = handle.start.bind(handle);
+          handle.start = listener => start(async (...update) => {
+            const [frame] = update;
+            if (frame.entries[0]?.kind !== 'pi.reset') { folded = true; return; }
+            assert.equal(frame.entries[0].head, frame.entries[0].id, 'keep the real native cut');
+            assert.ok(frame.entries.every(entry => !ToolResultEntry.is(entry)), 'the cut hides the interrupted result');
+            cut.resolve();
+            await (mode === 'reset' ? release.promise : streamed.promise);
+            await listener(...update);
+          });
+          return handle;
+        };
+        return conversation;
+      };
+      return harness;
+    });
+    const unsafe = defineTool({ name: 'fixture_unsafe', description: 'Must not replay', parameters: Type.Object({}), replay: 'unsafe',
+      async execute() { assert.fail('unsafe tool replayed'); } });
+    const handoff = defineTool({ name: 'fixture_handoff', description: 'Hand off fixture context', parameters: Type.Object({}), replay: 'safe',
+      execute: async () => ({ output: [], control: { handoff: 'Handoff fixture context' } }) });
+    const native = fixture({ extensions: [defineExtension({ name: 'fixture-tool-crash', tools: [unsafe, handoff] })] });
+    app = await openApplication({ ...native, storage }, ctx);
+    const views: View[] = [];
+    const warning = 'A tool call was interrupted. Genu cannot confirm what changed.\n';
+    const earlier = 'TOOL_CALLING_ASSISTANT';
+    let text = '';
+    let beforeConfirmation: string | undefined;
+    const input = new PassThrough();
+    const terminalContext = withCancel(ctx);
+    t.after(() => { terminalContext.cancel(); input.destroy(); });
+    let terminal: Promise<void> | undefined;
+    if (mode === 'handoff') {
+      const attach = app.attach.bind(app);
+      t.mock.method(app, 'attach', (id: ConversationId, observe: (view: View) => void, context: Context) =>
+        attach(id, view => {
+          if (view.recoveredInterruption !== undefined) beforeConfirmation ??= text;
+          views.push(view);
+          observe(view);
+        }, context));
+      const output = new Writable({ write(chunk, _encoding, callback) {
+        text += chunk;
+        if (text.includes(earlier)) streamed.resolve();
+        callback();
+      } });
+      terminal = runTerminal(app, { input, output }, terminalContext.context);
+      void terminal.catch(() => {});
+    }
+    const client = terminal ? undefined : await app.attach(rootId, view => views.push(view), ctx);
+    await cut.promise;
+    const hasPublication = (view: View) => mode === 'reset' ? view.problem?.code === 'Unanswered' : !view.pending && !!view.completed;
+    await until(() => views.some(hasPublication));
+    const publication = views.find(hasPublication)!;
+    const receipt = (await receipts()).find(record => record.id === original.id)!;
+    const { items } = await storage.scanEntries({ conversationId: rootId }, 32, undefined, ctx);
+    const interrupted = items.find(entry => ToolResultEntry.is(entry) && entry.data.diagnostics.some(({ code }) => code === 'interrupted'));
+    assert.ok(interrupted && folded);
+    assert.equal(native.requests.length, 0);
+    if (mode === 'reset') {
+      assert.equal(receipt.status, 'unanswered');
+      assert.equal(receipt.reason, 'reset');
+      assert.equal(receipt.answer, undefined);
+      assert.match(publication.problem!.message, new RegExp(`Recovered input ${receipt.id}.*\\(reset\\)`));
+      assert.equal(publication.pending, true, 'the receipt report precedes the held settled frame');
+    } else {
+      assert.ok(receipt.status === 'done' && receipt.type === 'input');
+      assert.equal(publication.completed?.entryId, receipt.answer);
+      assert.equal(publication.completed?.text, 'TOOL_CALLING_ASSISTANT');
+      assert.ok(receipt.answer < interrupted.id, 'the receipt answer predates the qualifying result');
+    }
+    if (terminal) {
+      await until(() => text.includes('you>'));
+      assert.equal(text.split(warning).length - 1, 1, text);
+      assert.ok(typeof beforeConfirmation === 'string' && beforeConfirmation.includes(earlier),
+        JSON.stringify({ beforeConfirmation, text, initial: views[0] }));
+      assert.ok(text.startsWith(beforeConfirmation), 'already streamed bytes stay in place');
+      assert.equal(text.split(earlier).length - 1, 1, text);
+      assert.ok(text.indexOf(earlier) < text.indexOf(warning) && text.indexOf(warning) < text.indexOf('you>'), text);
+      input.end('/quit\n');
+      await terminal;
+    }
+    assert.equal(publication.recoveredInterruption, original.id);
+    release.resolve();
+    await client?.detach();
+  });
+}
+
+test('recovery/order-and-scope: earlier and inherited interruptions do not qualify for placed or queued inputs', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'genu-old-interruption-'));
+  const file = join(directory, 'state.sqlite'), hold = Promise.withResolvers<void>();
+  let owner: Application | Harness | undefined;
+  t.after(async () => { await owner?.close(ctx); await rm(directory, { recursive: true, force: true }); });
+  await crashToolHost(directory, 'crash-tool-intent');
+  await crashToolHost(directory, 'crash-tool-result');
+  const before = fixture({ reply: (_request, n) => [{ text: 'answer to older turn', gate: n === 1 ? undefined : hold.promise }] });
+  const seed = owner = await Harness.open(await openNodeSqliteStorage(file), before, ctx);
+  const root = await seed.root(ctx);
+  const [previous] = (await seed.inspect(ctx)).submissions;
+  const old = await (await seed.submission(previous.id, ctx))!.wait(ctx);
+  assert.ok(old.status === 'done' && old.type === 'input');
+  const forked = await root.fork(old.answer, { ownership: { kind: 'ownerless' } }, ctx);
+  const placed = await root.submit({ type: 'input', content: 'new turn', requestId: 'placed' }, ctx);
+  const queued = await root.submit({ type: 'input', content: 'queued behind new turn', requestId: 'queued' }, ctx);
+  const inherited = await forked.submit({ type: 'input', content: 'fork turn', requestId: 'inherited' }, ctx);
+  const { items } = await forked.entries({}, 32, undefined, ctx);
+  const oldResult = items.find(entry => ToolResultEntry.is(entry) && entry.data.diagnostics.some(({ code }) => code === 'interrupted'));
+  assert.equal(oldResult?.conversationId, rootId, 'the native fork can read the interruption from its ancestor');
+  assert.equal((await placed.status(ctx)).status, 'placed');
+  assert.equal((await inherited.status(ctx)).status, 'placed');
+  assert.equal((await queued.status(ctx)).status, 'queued');
+  await seed.close(ctx);
+  const native = fixture({ reply: () => [{ text: 'answer to current turn' }] });
+  const storage = await openNodeSqliteStorage(file), settled = new Set<SubmissionId>();
+  const commit = storage.commit.bind(storage);
+  storage.commit = async (writes, context) => {
+    const seq = await commit(writes, context);
+    for (const write of writes) if (write.type === 'submission' && write.value.status === 'done') settled.add(write.value.id);
+    return seq;
+  };
+  const app = owner = await openApplication({ ...native, storage }, ctx);
+  const rootViews: View[] = [], forkViews: View[] = [];
+  const a = await app.attach(rootId, view => rootViews.push(view), ctx);
+  const b = await app.attach(forked.id, view => forkViews.push(view), ctx);
+  await until(() => [placed, queued, inherited].every(input => settled.has(input.id)) &&
+    [rootViews, forkViews].every(views => !views.at(-1)?.pending && views.at(-1)?.completed?.text === 'answer to current turn'));
+  assert.ok([...rootViews, ...forkViews].every(view => view.recoveredInterruption === undefined && !view.problem));
+  await a.detach();
+  await b.detach();
+});
+
+for (const replay of ['safe', 'unsafe'] as const) {
+  test(`recovery/order-and-scope: ${replay === 'safe' ? 'nested-only' : 'outer Codemode'} interruption`, { timeout: 10000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'genu-nested-recovery-'));
+    const file = join(directory, 'state.sqlite'), entered = Promise.withResolvers<void>();
+    let owner: Harness | Application | undefined;
+    t.after(async () => { await owner?.close(ctx); await rm(directory, { recursive: true, force: true }); });
+    let outerRuns = 0, nestedRuns = 0;
+    const inner = defineTool({ name: 'fixture_nested', description: 'Hold nested tool', parameters: Type.Object({}), replay: 'unsafe',
+      async execute(_args, _api, context) {
+        nestedRuns++;
+        entered.resolve();
+        return await awaitWithContext(new Promise<never>(() => {}), context);
+      } });
+    const outer = defineTool({ name: 'codemode', description: 'Fixture for the model-to-script boundary', parameters: Type.Object({}), replay,
+      async execute(_args, api, context) {
+        outerRuns++;
+        const result = await api.executeTool(inner.name, {}, context);
+        // Even explicitly forwarding the nested diagnostic does not turn a completed outer task into an interruption.
+        return { isError: result.isError, diagnostics: result.diagnostics };
+      } });
+    const extensions = [defineExtension({ name: 'nested-recovery-fixture', tools: [inner, outer] })];
+    const seeding = fixture({ extensions, reply: () => [{ calls: [{ id: 'script', name: outer.name, arguments: {} }] }] });
+    const seed = owner = await Harness.open(await openNodeSqliteStorage(file), seeding, ctx);
+    const root = await seed.root(ctx, { agent: seeding.agent });
+    const original = await root.submit({ type: 'input', content: 'start script', requestId: 'script-input' }, ctx);
+    await entered.promise;
+    await seed.close(ctx);
+    const native = fixture({ extensions, reply: () => [{ text: 'RECOVERED_SCRIPT' }] });
+    const storage = await openNodeSqliteStorage(file);
+    const app = owner = await openApplication({ ...native, storage }, ctx);
+    const views: View[] = [];
+    const client = await app.attach(rootId, view => views.push(view), ctx);
+    await until(() => views.some(view => !view.pending && view.completed?.text === 'RECOVERED_SCRIPT'));
+    const { items } = await storage.scanEntries({ conversationId: rootId }, 32, undefined, ctx);
+    const results = items.filter(ToolResultEntry.is);
+    assert.equal(results.length, 1, 'nested settlement is not a transcript result');
+    assert.ok(results[0].data.diagnostics.some(({ code }) => code === 'interrupted'));
+    assert.equal((await storage.task(results[0].byTaskId!, ctx))?.state.outcome?.status, replay === 'safe' ? 'completed' : 'failed');
+    assert.equal(outerRuns, replay === 'safe' ? 2 : 1);
+    assert.equal(nestedRuns, 1);
+    const identities = [...new Set(views.flatMap(view => view.recoveredInterruption === undefined ? [] : [view.recoveredInterruption]))];
+    assert.deepEqual(identities, replay === 'safe' ? [] : [original.id]);
+    await client.detach();
+  });
+}
 
 test('admission uncertainty preserves request identity and requires explicit unchanged-ID retry', { timeout: 10000 }, async t => {
   const reached = Promise.withResolvers<SubmissionId>(), hold = Promise.withResolvers<void>();

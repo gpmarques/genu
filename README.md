@@ -5,7 +5,7 @@ Genu is a terminal coding agent built on `pi-durable`. It can read and edit file
 - Work in several folders at once. Each workspace is a working folder with its own chats and at most one live chat window.
 - Return to a saved chat and recover an interrupted reply without sending the prompt again.
 - Search saved prompts and replies across workspaces. Use the Pi-style picker to choose a chat by title or folder.
-- Opt in to Codemode so the model can write JavaScript that calls Genu's tools. Genu shows the script and tool steps as they run.
+- Codemode lets the model write JavaScript that calls Genu's tools. Genu shows the script and tool steps as they run.
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,9 @@ genu chats --all "draft release"
 genu --resume "draft release"
 ```
 
-Type a message at `you>`. Type `/help` for chat commands or `/quit` to exit. Run `GENU_CODEMODE=1 genu` to enable Codemode for that run.
+Type a message at `you>`. Type `/help` for chat commands or `/quit` to exit. In an interactive terminal, Genu shows a notice when it waits for a summary of older messages before replying.
+
+Codemode is on by default. To turn it off for one run, use `GENU_CODEMODE=0 genu`. The model can still call tools directly. Saved tool choices still apply.
 
 `genu chats` lists the current workspace. Add `--all` to include all workspaces. Search ignores case and matches titles, folders, saved prompts, and completed replies. It excludes deleted chats, hidden reasoning, and raw tool records. Put `--` before a search that starts with a dash.
 
@@ -64,7 +66,7 @@ Type a message at `you>`. Type `/help` for chat commands or `/quit` to exit. Run
 
 ## Saved work
 
-Run `genu` again in the same folder to reopen its last selected chat. If you interrupted a reply, wait for recovery and do not resend the prompt. Genu can generate the reply again. It does not keep running after you exit or recover other workspaces in that window. If you enabled Codemode, use the same setting when you reopen unfinished work.
+Run `genu` again in the same folder to reopen its last selected chat. If you interrupted a reply, wait for recovery and do not resend the prompt. Genu can generate the reply again. If Genu confirms a tool call was interrupted during recovery, it warns that it cannot confirm what changed. It does not keep running after you exit or recover other workspaces in that window. Use the same Codemode setting when you reopen unfinished work.
 
 Installed chats live under `$HOME/.local/state/genu/workspaces`, one SQLite store per physical folder. If Genu reports an unsafe store path or a different saved folder, leave the files unchanged. Do not link stores together or point a source launch at an installed store.
 

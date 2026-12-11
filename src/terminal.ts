@@ -6,13 +6,18 @@ import { randomUUID } from 'node:crypto';
 import { withCancel, awaitWithContext } from '@earendil-works/chord/context';
 import type { Context } from '@earendil-works/chord';
 import type { TaskId } from '@earendil-works/pi-durable';
-import { isManagementFailure, type Application, type Answer, type Client, type View } from './application.ts';
+import { isManagementFailure, type Application, type Answer, type Client, type StartupWarningKey, type View } from './application.ts';
 import { singleLine } from './conversations.ts';
 
 export type TerminalStreams = {
   input: NodeJS.ReadableStream & { isTTY?: boolean };
   output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
 };
+export type StartupWarningOutput = {
+  handedOff(key: StartupWarningKey): void;
+  endOpening(outcome: 'failed' | 'discarded'): void;
+};
+export const STARTUP_INTERRUPTION_WARNING = 'A tool call was interrupted. Genu cannot confirm what changed.';
 type Segment = { thinking: string; text: string; tools: Map<string, string>; finalId?: Answer['entryId'] };
 type Script = { sourceShown?: boolean; resultId?: Answer['entryId']; steps: Map<string, { status: string; output: string }> };
 const chatHelp = `Chat commands:
@@ -37,9 +42,10 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
   let pending = 0;
   let released = false;
   let stopped = false;
+  const nativeWrites = new Map<Uint8Array, () => void>();
   const onError = (error: unknown) => notify?.(error);
   output.on('error', onError);
-  function writeNative(text: string | Uint8Array, callback: (error?: Error | null) => void) {
+  function writeNative(text: Uint8Array, callback: (error?: Error | null) => void) {
     if (stopped) { callback(); return; }
     pending++;
     function written(error?: unknown) {
@@ -49,19 +55,26 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
       callback?.(error as Error | null | undefined);
       if (released && pending === 0) setImmediate(() => output.removeListener('error', onError));
     }
-    try { output.write(text, written); }
-    catch (error) { written(error); }
+    const onNativeWrite = nativeWrites.get(text);
+    nativeWrites.delete(text);
+    try {
+      onNativeWrite?.(); // The borrowed write owns the line even on backpressure or a late failure.
+      output.write(text, written);
+    } catch (error) { written(error); }
   }
   // Queue on an owned stream so cancelled prints never enter the borrowed stream's queue.
   const forwarding = new Writable({ write(chunk, _encoding, callback) { writeNative(chunk, callback); } });
   forwarding.on('error', onError);
-  function write(text: string | Uint8Array) {
+  function write(text: string | Uint8Array, onNativeWrite?: () => void) {
     if (stopped) return;
-    forwarding.write(text);
+    if (!onNativeWrite) { forwarding.write(text); return; }
+    const chunk = Buffer.from(text);
+    nativeWrites.set(chunk, onNativeWrite);
+    forwarding.write(chunk);
   }
+  function stop() { stopped = true; nativeWrites.clear(); }
   return {
-    write,
-    stop() { stopped = true; },
+    write, stop,
     drain() {
       const drained = finished(forwarding, { cleanup: true });
       void drained.catch(() => {});
@@ -80,7 +93,7 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
       return stream;
     },
     async finish() {
-      stopped = true;
+      stop();
       // Observe errors already due this event turn, never wait for a blocked write callback.
       await new Promise(resolve => setImmediate(resolve));
       notify = undefined;
@@ -94,11 +107,12 @@ function outputWriter(output: TerminalStreams['output'], notify: ((error: unknow
  * A Client. It receives no native Storage or Harness handles.
  */
 export async function runTerminal(application: Application, { input, output }: TerminalStreams, context: Context,
-  onStop?: () => void, shellFolder?: string): Promise<void> {
+  onStop?: () => void, shellFolder?: string, startupWarning?: StartupWarningOutput): Promise<void> {
   const local = withCancel(context);
   const signal = local.context.abortSignal!;
   const segments = new Map<TaskId, Segment>();
   const scripts = new Map<string, Script>();
+  const shownNotices = new Set<string>();
   let completedId = 0;
   let currentTask: TaskId | undefined;
   let ownWait = false;
@@ -109,7 +123,13 @@ export async function runTerminal(application: Application, { input, output }: T
   let readyResolved = false;
   void ready.promise.catch(() => {});
   let attachment: Client | undefined;
-  let activeToken = {};
+  const initialToken = {};
+  let activeToken = initialToken;
+  let opening = startupWarning;
+  function endOpening(outcome: 'failed' | 'discarded') {
+    opening?.endOpening(outcome);
+    opening = undefined;
+  }
   let pendingToken: object | undefined;
   let clientFailure: unknown;
   let outputFailure: unknown;
@@ -118,7 +138,10 @@ export async function runTerminal(application: Application, { input, output }: T
   const cleanupErrors: unknown[] = [];
   let stopping = false;
   function notifyStop() {
-    if (signal.aborted) writer.stop();
+    if (signal.aborted) {
+      endOpening('discarded');
+      writer.stop();
+    }
     if (stopping) return;
     stopping = true;
     try { onStop?.(); } catch (error) { cleanupErrors.push(error); }
@@ -130,9 +153,9 @@ export async function runTerminal(application: Application, { input, output }: T
     outputFailure ??= error;
     local.cancel(error);
   }
-  function write(text: string) {
+  function write(text: string, onNativeWrite?: () => void) {
     if (outputFailure) throw outputFailure;
-    writer.write(text);
+    writer.write(text, onNativeWrite);
   }
   const color = process.env.NO_COLOR === undefined && process.env.FORCE_COLOR !== '0' &&
     (process.env.FORCE_COLOR !== undefined || (output.isTTY && process.env.TERM !== 'dumb'));
@@ -212,8 +235,26 @@ export async function runTerminal(application: Application, { input, output }: T
       }
     }
   }
+  function appendNotice(key: string, text: string, onNativeWrite?: () => void) {
+    if (shownNotices.has(key)) return;
+    shownNotices.add(key);
+    newLine();
+    write(`${text}\n`, onNativeWrite);
+  }
   function render(view: View) {
     renderScripts(view.codemode);
+    const firstInput = view.recoveredInterruption;
+    if (firstInput !== undefined) {
+      const conversationId = view.conversation.id;
+      const original = activeToken === initialToken ? opening : undefined;
+      appendNotice(`recovery:${conversationId}:${firstInput}`, STARTUP_INTERRUPTION_WARNING,
+        original && (() => original.handedOff({ conversationId, firstInput })));
+    }
+    if (input.isTTY && output.isTTY && view.blockingCompactions) {
+      for (const taskId of view.blockingCompactions) {
+        appendNotice(`compaction:${view.conversation.id}:${taskId}`, 'Summarizing older messages before replying.');
+      }
+    }
     if (view.response && currentTask !== view.response.taskId) newLine();
     if (view.response) {
       currentTask = view.response.taskId;
@@ -240,8 +281,10 @@ export async function runTerminal(application: Application, { input, output }: T
     currentTask = view.response?.taskId;
     if (view.problem) {
       newLine(); print('error', `${view.problem.code}: ${view.problem.message}`); newLine();
+      endOpening(firstInput !== undefined && view.problem.startupInput === firstInput ? 'failed' : 'discarded');
       ready.reject(Object.assign(new Error(view.problem.message), { code: view.problem.code }));
     } else if (!view.pending) {
+      endOpening('discarded');
       readyResolved = true;
       ready.resolve();
     } else if (readyResolved) {
@@ -257,6 +300,7 @@ export async function runTerminal(application: Application, { input, output }: T
       if (stopping || signal.aborted) return;
       if (token !== activeToken) {
         if (token !== pendingToken) return;
+        endOpening('discarded');
         activeToken = token;
         pendingToken = undefined;
         newLine();
@@ -290,7 +334,10 @@ export async function runTerminal(application: Application, { input, output }: T
       if (token !== activeToken) return;
       // The Host closes on normal stop too; that expected closure must not cancel output drain.
       if (stopping && end.reason === 'host_closed') return;
-      if (end.reason === 'failed' || end.reason === 'observer_failed') clientFailure = end.error ?? new Error('The Client failed.');
+      if (end.reason === 'failed' || end.reason === 'observer_failed') {
+        clientFailure = end.error ?? new Error('The Client failed.');
+        if (token === initialToken && !signal.aborted) endOpening('failed');
+      }
       if (end.reason !== 'detached') local.cancel(end.error ?? new Error('The Application closed.'));
     });
   }
@@ -308,7 +355,11 @@ export async function runTerminal(application: Application, { input, output }: T
       reader.once('close', () => { inputClosed = true; });
     }
     const lines = reader?.[Symbol.asyncIterator]();
-    attachment = await application.attach(application.defaultConversationId, observer(activeToken), local.context);
+    try { attachment = await application.attach(application.defaultConversationId, observer(initialToken), local.context); }
+    catch (error) {
+      if (!signal.aborted) endOpening('failed');
+      throw error;
+    }
     watchEnd(attachment, activeToken);
     if (shellFolder !== undefined) write('Type /help for chat commands.\n');
     let nextLine = lines?.next();
@@ -451,6 +502,7 @@ export async function runTerminal(application: Application, { input, output }: T
     try { if (attachment) await attachment.detach(); } catch (error) { cleanupErrors.push(error); }
     segments.clear();
     scripts.clear();
+    shownNotices.clear();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
     signal.removeEventListener('abort', notifyStop);

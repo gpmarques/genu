@@ -1,6 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { withCancel, withAbortSignal, withoutAbortSignal, awaitWithContext } from '@earendil-works/chord/context';
-import { Harness, AgentDoc, AssistantEntry, ConversationBusy, defineDoc, ROOT_CONVERSATION_ID, ToolResultEntry } from '@earendil-works/pi-durable';
+import { Harness, AgentDoc, AssistantEntry, ConversationBusy, defineDoc, GenerationTask, LiveDoc, ROOT_CONVERSATION_ID,
+  ToolResultEntry, ToolTask } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { CONVERSATION_METADATA_KIND, SAVED_CHAT_UNAVAILABLE, assistantText, conversationTitle, isConversationMetadata, object, safeText, validId,
   type ConversationMetadata } from './conversations.ts';
@@ -14,7 +15,9 @@ import type { AgentChange, Registry, Storage, InputSubmissionDraft, SettledSubmi
 } from '@earendil-works/pi-durable';
 
 type InstalledSelection = { folder: string; id?: number };
-export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange; installed?: InstalledSelection };
+export type StartupWarningKey = Readonly<{ conversationId: ConversationId; firstInput: SubmissionId }>;
+export type ApplicationOptions = { models: Models; registry: Registry; storage: Storage; agent: AgentChange;
+  installed?: InstalledSelection; onStartupInterruption?: (key: StartupWarningKey) => void };
 export type Input = { text: string; requestId: string } & Pick<InputSubmissionDraft, 'whenBusy'>;
 export type Answer = { entryId: EntryId; taskId: TaskId; text: string };
 export type Result = { receipt: SettledSubmissionRecord; answer?: Answer };
@@ -58,7 +61,9 @@ export type View = {
   initial: boolean; revision: number; pending: boolean;
   response?: { taskId: TaskId; thinking: string; text: string; tools: readonly ToolActivity[] };
   codemode?: readonly CodemodeActivity[];
-  completed?: Answer; problem?: { code: string; message: string };
+  recoveredInterruption?: SubmissionId;
+  blockingCompactions?: readonly TaskId[];
+  completed?: Answer; problem?: { code: string; message: string; startupInput?: SubmissionId };
 };
 export type ClientEnd = { reason: 'detached' | 'observer_failed' | 'host_closed' | 'failed'; error?: unknown };
 export interface Client {
@@ -201,7 +206,7 @@ function setCodemodeResult(activity: CodemodeActivity, entryId: EntryId, result:
     activity.steps.push({ key: `${result.toolCallId}/c${row.id}`, name: row.name, state: row.status, output: '' });
   }
 }
-async function scanCodemodeEntries(tx: Tx, id: ConversationId, minEntryId: EntryId, maxEntryId: EntryId) {
+async function scanEntryRange(tx: Pick<Tx, 'scanEntries'>, id: ConversationId, minEntryId: EntryId, maxEntryId: EntryId) {
   const entries: EntryRecord[] = [];
   let cursor: Cursor | undefined;
   do {
@@ -209,6 +214,95 @@ async function scanCodemodeEntries(tx: Tx, id: ConversationId, minEntryId: Entry
     entries.push(...page.items); cursor = page.next;
   } while (cursor);
   return entries;
+}
+type StartupRun = {
+  conversationId: ConversationId;
+  firstInput: SubmissionId;
+  inputs: ReadonlySet<SubmissionId>;
+  firstPlacement: EntryId;
+  pausedTail: EntryId;
+  confirmed: boolean;
+  round?: { generation: TaskId; assistant: EntryId; unresolved: Set<TaskId> };
+};
+type StoredTask = NonNullable<Awaited<ReturnType<Storage['task']>>>;
+
+function interruptedResultId(writer: StoredTask) {
+  const outcome = writer.state.outcome;
+  if (outcome?.status !== 'failed' && outcome?.status !== 'aborted') return;
+  const link = outcome.result;
+  if (object(link) && (link.kind === 'model' || (writer.version === 1 && link.kind === undefined)) && validId(link.entryId)) {
+    return link.entryId as EntryId;
+  }
+}
+function hasInterruption(entry: EntryRecord) {
+  return ToolResultEntry.is(entry) && Array.isArray(entry.data?.diagnostics) &&
+    entry.data.diagnostics.some(diagnostic => object(diagnostic) && diagnostic.code === 'interrupted');
+}
+async function matchesInterruption(storage: Storage, run: StartupRun, writer: StoredTask, result: EntryRecord, context: Context) {
+  if (result.conversationId !== run.conversationId || writer.conversationId !== run.conversationId ||
+      writer.kind !== ToolTask.definition.name || writer.id !== result.byTaskId || writer.owner === undefined ||
+      interruptedResultId(writer) !== result.id || !hasInterruption(result)) return false;
+  const input = writer.input;
+  if (!object(input) || (input.kind !== 'model' && !(writer.version === 1 && input.kind === undefined)) ||
+      !validId(input.assistant) || typeof input.callId !== 'string' ||
+      input.assistant <= run.firstPlacement || input.assistant >= result.id) return false;
+  const assistant = (await storage.entry(input.assistant as EntryId, context))?.entry;
+  const message = assistant?.model?.[0], reply = result.model?.[0];
+  if (!AssistantEntry.is(assistant) || assistant.conversationId !== run.conversationId || assistant.byTaskId !== writer.owner ||
+      message?.role !== 'assistant' || reply?.role !== 'toolResult' || !reply.isError || reply.toolCallId !== input.callId ||
+      !message.content.some(part => part.type === 'toolCall' && part.id === input.callId && part.name === reply.toolName)) return false;
+  const generation = await storage.task(writer.owner, context);
+  return generation?.kind === GenerationTask.definition.name && generation.conversationId === run.conversationId;
+}
+async function optionalEvidence<T>(read: () => Promise<T>): Promise<T | undefined> {
+  try { return await read(); } catch { return undefined; }
+}
+async function captureStartupRuns(harness: Harness, storage: Storage, inspection: HarnessInspection, confirm: (run: StartupRun) => void, context: Context) {
+  type PlacedInput = Extract<SubmissionRecord, { type: 'input'; status: 'placed' }>;
+  const placed = new Map<ConversationId, PlacedInput[]>();
+  for (const receipt of inspection.submissions) {
+    if (receipt.type !== 'input' || receipt.status !== 'placed') continue;
+    const group = placed.get(receipt.conversationId);
+    if (group) group.push(receipt); else placed.set(receipt.conversationId, [receipt]);
+  }
+  const runs = new Map<ConversationId, StartupRun>();
+  for (const [id, receipts] of placed) {
+    const live = await harness.snapshot(LiveDoc, id, context).catch(() => undefined);
+    if (!live?.run) continue;
+    const { taskId, inputs } = live.run;
+    const matching = receipts.filter(receipt => inputs.includes(receipt.id)).sort((a, b) => a.entry - b.entry);
+    const first = matching[0];
+    if (!first) continue;
+    // Keep the Session's ordering, but bypass its fatal storage guard for warning-only history reads.
+    await harness.commit(async () => {
+      const tail = (await storage.scanEntries({ conversationId: id, order: 'descending' }, 1, undefined, context)).items[0];
+      if (!tail || tail.id < first.entry) return;
+      const run: StartupRun = { conversationId: id, firstInput: first.id, inputs: new Set(matching.map(({ id }) => id)),
+        firstPlacement: first.entry, pausedTail: tail.id, confirmed: false };
+      runs.set(id, run);
+      const generation = await optionalEvidence(() => storage.task(taskId, context));
+      const checkpoint = generation?.state.checkpoint;
+      if (generation?.kind === GenerationTask.definition.name && generation.conversationId === id &&
+          object(checkpoint) && checkpoint.phase === 'tools' && validId(checkpoint.assistant) &&
+          Array.isArray(checkpoint.tools) && checkpoint.tools.every(validId)) {
+        run.round = { generation: taskId, assistant: checkpoint.assistant as EntryId, unresolved: new Set(checkpoint.tools as TaskId[]) };
+      }
+      const history: Pick<Tx, 'scanEntries'> = {
+        scanEntries: (query, limit, cursor) => storage.scanEntries(query, limit, cursor, context),
+      };
+      for (const entry of await scanEntryRange(history, id, first.entry, tail.id)) {
+        const writerId = entry.byTaskId;
+        if (entry.conversationId !== id || writerId === undefined || !hasInterruption(entry)) continue;
+        const writer = await optionalEvidence(() => storage.task(writerId, context));
+        if (writer && await optionalEvidence(() => matchesInterruption(storage, run, writer, entry, context))) {
+          confirm(run);
+          break;
+        }
+      }
+    }, context).catch(() => {});
+  }
+  context.abortSignal?.throwIfAborted();
+  return runs;
 }
 function codemodeOf(entries: readonly EntryRecord[], live: LiveState | undefined, assistant: EntryRecord | undefined, after: number, through: number) {
   const scripts = new Map<string, CodemodeActivity>();
@@ -273,7 +367,7 @@ function answerOf(entry: EntryRecord | undefined): Answer {
  * Transfer Storage ownership, including on failed open. Models and Registry stay host-owned.
  * The host Context is borrowed, never a Client prompt context.
  */
-export async function openApplication({ models, registry, storage, agent, installed }: ApplicationOptions, context: Context): Promise<Application> {
+export async function openApplication({ models, registry, storage, agent, installed, onStartupInterruption }: ApplicationOptions, context: Context): Promise<Application> {
   const cleanup = withoutAbortSignal(context);
   const environments = new Map<string | undefined, NodeExecutionEnv>();
   let harness: Harness | undefined;
@@ -319,7 +413,12 @@ export async function openApplication({ models, registry, storage, agent, instal
     if (chosen !== undefined && chosen !== saved.selectedId) {
       await harness.commit(async tx => { const doc = await tx.doc(ConversationMetadataDoc); doc.selectedId = chosen; }, context);
     }
-    return createApplication(harness, selected.id, storage, environments, initialInspection, models, registry, agent, cleanup, installed);
+    function confirm(run: StartupRun) {
+      run.confirmed = true;
+      if (run.conversationId === selected.id) onStartupInterruption?.({ conversationId: run.conversationId, firstInput: run.firstInput });
+    }
+    const startupRuns = await captureStartupRuns(harness, storage, initialInspection, confirm, context);
+    return createApplication(harness, selected.id, storage, environments, initialInspection, startupRuns, confirm, models, registry, agent, cleanup, installed);
   } catch (primary) {
     const errors = [primary];
     try {
@@ -334,14 +433,14 @@ export async function openApplication({ models, registry, storage, agent, instal
 }
 
 function createApplication(harness: Harness, defaultConversationId: ConversationId, storage: Storage,
-  environments: Map<string | undefined, NodeExecutionEnv>, initialInspection: HarnessInspection,
-  models: Models, registry: Registry, agent: AgentChange, cleanup: Context, installed?: InstalledSelection): Application {
+  environments: Map<string | undefined, NodeExecutionEnv>, initialInspection: HarnessInspection, startupRuns: Map<ConversationId, StartupRun>,
+  confirm: (run: StartupRun) => void, models: Models, registry: Registry, agent: AgentChange, cleanup: Context, installed?: InstalledSelection): Application {
   const attachments = new Set<InternalClient>();
   const opening = new Set<Promise<unknown>>();
   const recovering = new Set<Promise<void>>();
   const admissions = new Set<Promise<unknown>>();
   const pins = new Map<ConversationId, number>();
-  const problems = new Map<ConversationId, ConversationProblem>();
+  const problems = new Map<ConversationId, ConversationProblem & NonNullable<View['problem']>>();
   const fatalNotification = Promise.withResolvers<ManagementFailure>();
   const codemodeInstalled = () => registry.snapshot().tools().some(({ tool }) => tool.name === 'codemode');
   let admission: Promise<unknown> = Promise.resolve();
@@ -393,25 +492,56 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     }
   });
 
+  async function reconcileStartupRound(run: StartupRun, context: Context) {
+    const round = run.round;
+    if (run.confirmed || !round?.unresolved.size) return;
+    // Share decisions on the Session line without putting optional evidence through its storage guard.
+    await harness.commit(async () => {
+      if (run.confirmed) return;
+      for (const id of round.unresolved) {
+        const writer = await optionalEvidence(() => storage.task(id, context));
+        if (writer && !writer.state.outcome) continue;
+        const resultId = writer && interruptedResultId(writer);
+        if (writer && resultId !== undefined && resultId > run.pausedTail && writer.owner === round.generation &&
+            object(writer.input) && writer.input.assistant === round.assistant) {
+          const result = (await optionalEvidence(() => storage.entry(resultId, context)))?.entry;
+          if (result && await optionalEvidence(() => matchesInterruption(storage, run, writer, result, context))) {
+            confirm(run);
+            break;
+          }
+        }
+        round.unresolved.delete(id);
+      }
+    }, context).catch(() => {});
+  }
+
   function startProgress() {
     harness.resume();
     for (const record of initialInspection.submissions) {
       const recovery = (async () => {
+        const candidate = startupRuns.get(record.conversationId);
+        const run = candidate?.inputs.has(record.id) ? candidate : undefined;
+        const startupInput = run?.firstInput;
         try {
-          const submission = await harness.submission(record.id, progress.context);
-          if (!submission) throw failure('RecoveryFailed', 'The saved input receipt is missing.');
-          const receipt = await submission.wait(progress.context);
+          let receipt: SettledSubmissionRecord;
+          try {
+            const submission = await harness.submission(record.id, progress.context);
+            if (!submission) throw failure('RecoveryFailed', 'The saved input receipt is missing.');
+            receipt = await submission.wait(progress.context);
+          } finally {
+            if (run) await reconcileStartupRound(run, progress.context);
+          }
           if (receipt.status === 'done') {
             if (receipt.type === 'input') answerOf(await harness.commit(tx => tx.entry(receipt.answer!), progress.context));
             problems.delete(record.conversationId);
           } else {
-            report(record.conversationId, { code: 'Unanswered', message: `Recovered input ${receipt.id} ended without an answer (${receipt.reason}).` });
+            report(record.conversationId, { code: 'Unanswered', message: `Recovered input ${receipt.id} ended without an answer (${receipt.reason}).`, startupInput });
           }
         } catch (error) {
           if (!sealed) {
             report(record.conversationId, {
               code: errorCode(error) === 'ReconciliationFailed' ? 'ReconciliationFailed' : 'RecoveryFailed',
-              message: 'Saved work could not be reconciled. No input was resubmitted.',
+              message: 'Saved work could not be reconciled. No input was resubmitted.', startupInput,
             });
           }
         }
@@ -632,6 +762,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     let ending: Promise<void> | undefined;
     let revision = 0;
     let current: ConversationView | undefined;
+    type WaitCandidate = { firstInput: SubmissionId; ids: readonly TaskId[] };
+    let stagedCompactions: WaitCandidate | undefined;
     let currentThrough = 0;
     let codemodeFloor = 0;
     let codemodeHead: EntryId | undefined;
@@ -692,10 +824,12 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         detach: () => end('detached'),
       },
       async activate() {
-        await enqueue(() => {
+        await enqueue(async () => {
           if (internal.phase !== 'staging' || sealed) throw new ManagedFailure('ClientClosed', 'The candidate Client is closed.');
+          const waitCandidate = stagedCompactions;
+          stagedCompactions = undefined;
           visible = true; internal.phase = 'active';
-          return deliver(true);
+          await deliver(true, [], waitCandidate);
         });
         if (!active) throw new ManagedFailure('ClientClosed', 'The candidate Client ended before activation.');
         if (!started) { started = true; startProgress(); }
@@ -713,7 +847,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
     stage.context.abortSignal!.addEventListener('abort', onStageAbort, { once: true });
 
     let location: ChatLocation | undefined;
-    async function deliver(initial = false, savedScripts: readonly CodemodeActivity[] = []) {
+    async function deliver(initial = false, savedScripts: readonly CodemodeActivity[] = [], waitCandidate?: WaitCandidate) {
       if (!active || !visible) return;
       // These built-in document kinds are validated and owned by the native Harness.
       const live = current?.docs['pi.live'] as LiveState | undefined;
@@ -729,7 +863,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           const cut = marker.head;
           if (marker.id !== codemodeHead && cut > codemodeFloor + 1) {
             const from = (codemodeFloor + 1) as EntryId, to = (cut - 1) as EntryId;
-            const missed = await harness.commit(tx => scanCodemodeEntries(tx, id, from, to), child.context);
+            const missed = await harness.commit(tx => scanEntryRange(tx, id, from, to), child.context);
             if (!active || !visible) return;
             entries = [...missed, ...entries];
           }
@@ -760,6 +894,16 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           state: slot.status, output: slot.output ?? '',
         })),
       } : undefined;
+      let blockingCompactions: readonly TaskId[] | undefined;
+      if (waitCandidate?.ids.length) {
+        // Settlement can overtake a watch frame even after its placed receipt was read.
+        const latest = await harness.snapshot(LiveDoc, id, child.context).catch(() => undefined);
+        if (!active || !visible) return;
+        if (latest?.run?.inputs[0] === waitCandidate.firstInput) {
+          blockingCompactions = waitCandidate.ids.filter(taskId => latest.compactions?.some(wait => wait.blocking && wait.taskId === taskId));
+        }
+      }
+      const recovery = startupRuns.get(id);
       const view = {
         conversation: { id, title: titleForClient },
         ...(location ? { location } : {}),
@@ -767,6 +911,8 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
         pending: !!live?.run || !!(current?.docs['pi.inbox'] as InboxState | undefined)?.items?.length,
         ...(response ? { response } : {}), ...(completed ? { completed } : {}),
         ...(scripts.length ? { codemode: scripts } : {}),
+        ...(recovery?.confirmed ? { recoveredInterruption: recovery.firstInput } : {}),
+        ...(blockingCompactions?.length ? { blockingCompactions } : {}),
         ...(problem ? { problem } : {}),
       };
       try {
@@ -783,7 +929,10 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
 
     async function project(frame: ConversationView, initial: boolean) {
       current = frame;
-      const pending = !!(frame.docs['pi.live'] as LiveState | undefined)?.run || !!(frame.docs['pi.inbox'] as InboxState | undefined)?.items?.length;
+      const live = frame.docs['pi.live'] as LiveState | undefined;
+      const pending = !!live?.run || !!(frame.docs['pi.inbox'] as InboxState | undefined)?.items?.length;
+      const waitIds = live?.run && live.compactions?.filter(wait => wait.blocking).map(wait => wait.taskId);
+      const firstInput = waitIds?.length ? live?.run?.inputs[0] : undefined;
       // A handoff can remove the answer from active context. The frame's history cutoff still excludes future answers.
       const through = currentThrough = frame.entries.reduce((last, entry) => Math.max(last, entry.id), 0);
       if (initial) {
@@ -793,19 +942,32 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
       let cursor: Cursor | undefined;
       let candidate: Extract<SubmissionRecord, {type: 'input'; status: 'done'}> | undefined;
       let latestInput: Extract<SubmissionRecord, {type: 'input'}> | undefined;
+      let stillPlaced = false, startupSettled = false;
+      const startup = startupRuns.get(id);
       do {
         const page = await storage.scanSubmissions({ conversationId: id }, 256, cursor, child.context);
         for (const receipt of page.items) {
-          if (receipt.type === 'input' && (!latestInput || receipt.id > latestInput.id)) latestInput = receipt;
-          if (receipt.type === 'input' && receipt.status === 'done' &&
+          if (receipt.type !== 'input') continue;
+          if (receipt.id === firstInput && receipt.status === 'placed') stillPlaced = true;
+          if (startup?.inputs.has(receipt.id) && (receipt.status === 'done' || receipt.status === 'unanswered')) startupSettled = true;
+          if (!latestInput || receipt.id > latestInput.id) latestInput = receipt;
+          if (receipt.status === 'done' &&
               receipt.answer <= through &&
               (!candidate || receipt.answer > candidate.answer)) candidate = receipt;
         }
         cursor = page.next;
       } while (cursor);
+      if (started && startup?.round && !startup.confirmed) {
+        const { generation, unresolved } = startup.round;
+        if (startupSettled || live?.run?.taskId !== generation || !live.tools ||
+            live.tools.some(slot => slot.entry !== undefined && slot.taskId !== undefined && unresolved.has(slot.taskId))) {
+          await reconcileStartupRound(startup, child.context);
+        }
+      }
       if (initial && pending) startupFloor = candidate?.answer ?? 0;
       if (latestInput?.status === 'unanswered' && !pending) {
-        problem = { code: 'Unanswered', message: `Input ${latestInput.id} ended without an answer (${latestInput.reason}).` };
+        problem = { code: 'Unanswered', message: `Input ${latestInput.id} ended without an answer (${latestInput.reason}).`,
+          startupInput: startup?.inputs.has(latestInput.id) ? startup.firstInput : undefined };
       }
       if (candidate && candidate.answer > startupFloor && (!completed || candidate.answer > completed.entryId)) {
         completed = answerOf(frame.entries.find(entry => entry.id === candidate.answer) ??
@@ -817,7 +979,9 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           problem = { code: 'BlockedWork', message: 'Saved work cannot run with the installed registry.' };
         }
       }
-      await deliver(initial);
+      const waitCandidate = stillPlaced && firstInput !== undefined && waitIds?.length ? { firstInput, ids: waitIds } : undefined;
+      if (visible) await deliver(initial, [], waitCandidate);
+      else if (internal.phase === 'staging') stagedCompactions = waitCandidate;
     }
 
     async function submit(input: Input, waitContext: Context): Promise<Result> {
@@ -860,7 +1024,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
               const answer = answerOf(await tx.entry(settled.answer!));
               const after = Math.max(settled.entry, codemodeFloor);
               if (settled.type !== 'input' || after >= answer.entryId || !codemodeInstalled()) return { answer };
-              const entries = await scanCodemodeEntries(tx, id, settled.entry, answer.entryId);
+              const entries = await scanEntryRange(tx, id, settled.entry, answer.entryId);
               return { answer, scripts: codemodeOf(entries, undefined, undefined, after, answer.entryId).scripts };
             }, wait.context) : {};
             if (answer && (!completed || answer.entryId > completed.entryId)) completed = answer;
@@ -947,6 +1111,7 @@ function createApplication(harness: Harness, defaultConversationId: Conversation
           try { await env.cleanup(cleanup); } catch (error) { errors.push(error); }
         }
         environments.clear();
+        startupRuns.clear();
         if (errors.length) throw combined(errors, 'Application cleanup failed.');
       })();
       return closing;

@@ -9,13 +9,14 @@ import { once } from 'node:events';
 import { BACKGROUND_CONTEXT as ctx, createContextKey, withContextValue, awaitWithContext, withCancel } from '@earendil-works/chord/context';
 import { MemoryStorage, Harness, defineTool, defineExtension, hook, GenerationTask, AssistantEntry, ToolResultEntry } from '@earendil-works/pi-durable';
 import { Type } from '@earendil-works/pi-ai';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
 import { fixture, until, assertTerminalStreaming, type FixtureOptions } from './fixtures/provider.ts';
-import { openApplication, type ClientEnd, type View } from '../src/application.ts';
+import { openApplication, type Application, type ClientEnd, type View } from '../src/application.ts';
 import { runTerminal } from '../src/terminal.ts';
 import type { Context } from '@earendil-works/chord';
-import type { Conversation, LiveState } from '@earendil-works/pi-durable';
+import type { Conversation, LiveState, TaskId } from '@earendil-works/pi-durable';
 import { ROOT_CONVERSATION_ID as rootId } from '@earendil-works/pi-durable';
 
 async function terminal(t: TestContext, reply: FixtureOptions['reply'], lines: string) {
@@ -43,6 +44,240 @@ test('terminal streams readable thinking and answer without duplicate final; pip
   assert.doesNotMatch(noThinking.text, /thinking>|secret|opaque-not-displayable/);
   assert.equal(noThinking.text.match(/no reasoning/g)!.length, 1);
 });
+
+test('recovery/order-and-scope: Terminal warns once on late attach, before the reply and prompt', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'genu-terminal-recovery-'));
+  const file = join(directory, 'state.sqlite'), caller = withCancel(ctx), entered = Promise.withResolvers<void>();
+  const input = new PassThrough();
+  let owner: Harness | Application | undefined, running: Promise<void> | undefined;
+  t.after(async () => {
+    caller.cancel(); input.destroy();
+    await running?.catch(() => {});
+    try { await owner?.close(ctx); } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  let executions = 0;
+  const unsafe = defineTool({ name: 'fixture_unsafe', description: 'Hold harmless output', parameters: Type.Object({}), replay: 'unsafe',
+    async execute(_args, _api, context) {
+      if (++executions === 2) entered.resolve();
+      await awaitWithContext(new Promise<never>(() => {}), context);
+      return { output: [] };
+    } });
+  const extensions = [defineExtension({ name: 'terminal-recovery-tool', tools: [unsafe] })];
+  const before = fixture({ extensions, reply: () => [{ calls: ['one', 'two'].map(id => ({ id, name: unsafe.name, arguments: {} })) }] });
+  const seed = owner = await Harness.open(await openNodeSqliteStorage(file), before, ctx);
+  await seed.root(ctx, { agent: before.agent });
+  const other = await seed.createConversation({ ownership: { kind: 'ownerless' }, agent: before.agent }, ctx);
+  const original = await other.submit({ type: 'input', content: 'unfinished fixture', requestId: 'original' }, ctx);
+  await entered.promise;
+  await seed.close(ctx); // On disk both tools have execution intent. Hard crash is covered by the child tests.
+  const native = fixture({ extensions, reply: () => [{ text: 'RECOVERED_BACKGROUND_REPLY' }] });
+  const storage = await openNodeSqliteStorage(file), settled = Promise.withResolvers<void>();
+  const commit = storage.commit.bind(storage);
+  storage.commit = async (writes, context) => {
+    const seq = await commit(writes, context);
+    if (writes.some(write => write.type === 'submission' && write.value.id === original.id && write.value.status === 'done')) settled.resolve();
+    return seq;
+  };
+  const application = owner = await openApplication({ ...native, storage }, ctx);
+  let text = '';
+  const output = new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } });
+  running = runTerminal(application, { input, output }, caller.context);
+  void running.catch(() => {});
+  await settled.promise;
+  await until(() => text.includes('you>'));
+  assert.equal((await storage.submission(original.id, ctx))?.status, 'done');
+  const notice = 'A tool call was interrupted. Genu cannot confirm what changed.';
+  assert.doesNotMatch(text, /Genu cannot confirm|RECOVERED_BACKGROUND_REPLY/);
+  const beforeOpen = text.length;
+  input.write(`/open ${other.id}\n`);
+  await until(() => text.slice(beforeOpen).includes('RECOVERED_BACKGROUND_REPLY\nyou>'));
+  input.end(`/open ${rootId}\n/open ${other.id}\n/quit\n`);
+  await running;
+  const inChat = text.slice(beforeOpen);
+  assert.match(inChat, new RegExp(`conversation> ${other.id}:`));
+  assert.ok(inChat.includes(`\n${notice}\nagent> RECOVERED_BACKGROUND_REPLY\nyou>`), inChat);
+  assert.equal(text.split(notice).length - 1, 1);
+  assert.equal(text.split('RECOVERED_BACKGROUND_REPLY').length - 1, 2, 'both openings completed');
+  const { items } = await storage.scanEntries({ conversationId: other.id }, 32, undefined, ctx);
+  assert.equal(items.filter(entry => ToolResultEntry.is(entry) && entry.data.diagnostics.some(({ code }) => code === 'interrupted')).length, 2);
+  assert.equal(executions, 2, 'neither unsafe execution ran twice');
+  await application.close(ctx);
+  const relaunch = owner = await openApplication({ ...native, storage: await openNodeSqliteStorage(file) }, ctx);
+  const views: View[] = [];
+  const restored = await relaunch.attach(other.id, view => views.push(view), ctx);
+  assert.equal(views[0].completed?.text, 'RECOVERED_BACKGROUND_REPLY');
+  assert.equal(views[0].recoveredInterruption, undefined, 'a settled relaunch does not warn');
+  await restored.detach();
+});
+
+test('compaction/terminal-order: one plain notice per wait ID before the fixture reply', { timeout: 10000 }, async t => {
+  const release = Promise.withResolvers<void>(), caller = withCancel(ctx);
+  const waitFixture = Promise.withResolvers<(taskId: TaskId) => void>();
+  const native = fixture({ reply: () => [{ text: 'Partial' }, { text: 'Partial fixture reply.', gate: release.promise }] });
+  const app = await openApplication({ ...native, storage: new MemoryStorage() }, ctx);
+  const attach = app.attach.bind(app);
+  let phase: 'partial' | 'waits' | 'reply' = 'partial';
+  t.mock.method(app, 'attach', (id: typeof rootId, observe: (view: View) => void, context: Context) =>
+    attach(id, view => {
+      if (phase === 'waits') return; // Keep native frames out of the consecutive fixture views.
+      observe(view);
+      if (phase !== 'partial' || view.response?.text !== 'Partial') return;
+      phase = 'waits';
+      waitFixture.resolve(taskId => observe({ ...view, blockingCompactions: [taskId] }));
+    }, context));
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; return this; } });
+  let text = '';
+  const output = Object.assign(new Writable({ write(chunk, _encoding, callback) { text += chunk; callback(); } }),
+    { isTTY: true, columns: 80, rows: 24 });
+  const running = runTerminal(app, { input, output }, caller.context);
+  t.after(async () => {
+    release.resolve(); caller.cancel();
+    try { await running; } finally { input.destroy(); await app.close(ctx); }
+  });
+  await until(() => text.includes('you>'));
+  input.write('fixture input\r');
+  const showWait = await waitFixture.promise;
+  const notice = 'Summarizing older messages before replying.';
+  for (const [taskId, count] of [[42, 1], [42, 1], [43, 2], [43, 2]] as const) {
+    showWait(taskId as TaskId);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(text.split('\n').filter(line => line === notice).length, count, `notice count after task ${taskId}`);
+  }
+  phase = 'reply';
+  release.resolve();
+  await until(() => {
+    const reply = text.indexOf('fixture reply.\n');
+    return reply >= 0 && text.indexOf('you>', reply) >= 0;
+  });
+  input.write('/quit\r');
+  await running;
+
+  assert.ok(text.includes(`Partial\n${notice}\n${notice}\n`), text);
+  assert.ok(text.lastIndexOf(notice) < text.indexOf('fixture reply.\n'), text);
+  assert.equal(text.split(notice).length - 1, 2);
+  assert.equal(text.split('Partial').length - 1, 1);
+});
+
+for (const [scenario, inputTTY, outputTTY] of [
+  ['held reply', true, true], ['summary error', true, true], ['retired attachment', true, true],
+  ['pipe input', false, true], ['pipe output', true, false],
+] as const) {
+  test(`compaction/terminal-order: ${scenario} with a native blocking summary`, { timeout: 10000 }, async t => {
+    const releaseSummary = Promise.withResolvers<void>(), releaseRetry = Promise.withResolvers<void>();
+    const overflow = Promise.withResolvers<void>(), projected = Promise.withResolvers<void>();
+    const retry = Promise.withResolvers<void>(), settled = Promise.withResolvers<void>();
+    const slow = scenario === 'held reply', failure = scenario === 'summary error';
+    const open = Harness.open;
+    t.mock.method(Harness, 'open', async (...[storage, options, context]: Parameters<typeof open>) => {
+      const harness = await open(storage, { ...options, settings: {
+        compaction: { reserveTokens: 2048, keepRecentTokens: 64, backgroundTokens: 0 },
+        retry: { baseDelayMs: 20, maxRetries: 1 },
+      } }, context);
+      const get = harness.conversation.bind(harness);
+      harness.conversation = async (...args) => {
+        const chat = await get(...args);
+        if (!chat) return;
+        const watch = chat.watch.bind(chat);
+        chat.watch = async context => {
+          const handle = await watch(context), start = handle.start.bind(handle);
+          handle.start = listener => start(async (...update) => {
+            await listener(...update);
+            const wait = (update[0].docs['pi.live'] as LiveState | undefined)?.compactions?.find(wait => wait.blocking);
+            if (wait) projected.resolve();
+            if (wait?.attempt === 2) retry.resolve();
+          });
+          return handle;
+        };
+        return chat;
+      };
+      return harness;
+    });
+    const native = fixture({ reply: (_request, n) => {
+      if (n === 1) return [{ text: 'Seed reply ' + 'word '.repeat(70) }];
+      if (n === 2) return [{ text: 'Partial' }, { error: 'Input exceeds the context window', gate: overflow.promise }];
+      if (n === 3) return [{ text: 'Native summary', error: failure ? 'Permanent summary failure' : slow ? '429 rate limit' : undefined, gate: releaseSummary.promise }];
+      if (slow && n === 4) return [{ text: 'Native summary', gate: releaseRetry.promise }];
+      return [{ text: 'Tail answer' }];
+    } });
+    const storage = new MemoryStorage(), app = await openApplication({ ...native, storage }, ctx);
+    const attach = app.attach.bind(app);
+    let problem: View['problem'], retired: (() => void) | undefined;
+    t.mock.method(app, 'attach', (...[id, observe, context]: Parameters<typeof attach>) =>
+      attach(id, view => {
+        if (scenario === 'retired attachment' && view.blockingCompactions?.length) {
+          // Hold an actual wait view until this Terminal observer no longer owns the display.
+          retired ??= () => observe(view);
+          return;
+        }
+        observe(view);
+        if (view.completed?.text === 'Tail answer') settled.resolve();
+        if (view.problem) problem = view.problem;
+      }, context));
+    const input = Object.assign(new PassThrough(), { isTTY: inputTTY, isRaw: false,
+      setRawMode(raw: boolean) { this.isRaw = raw; return this; } });
+    let text = '', resume: (() => void) | undefined;
+    const output = Object.assign(new Writable({ write(chunk, _encoding, callback) {
+      text += chunk;
+      if (slow && String(chunk) === 'Partial') resume = callback;
+      else callback();
+    } }), { isTTY: outputTTY, columns: 80, rows: 24 });
+    const caller = withCancel(ctx), running = runTerminal(app, { input, output }, caller.context);
+    void running.catch(() => {});
+    t.after(async () => {
+      overflow.resolve(); releaseSummary.resolve(); releaseRetry.resolve(); caller.cancel(); resume?.(); input.destroy();
+      try { await running.catch(() => {}); } finally { await app.close(ctx); }
+    });
+    const send = (line: string) => input.write(line + (inputTTY ? '\r' : '\n'));
+    await until(() => text.includes('you>'));
+    send('seed');
+    await until(() => text.includes('Seed reply') && text.lastIndexOf('you>') > text.indexOf('Seed reply'));
+    send('trigger overflow');
+    await until(() => text.includes('Partial'));
+    overflow.resolve();
+    await projected.promise;
+    await until(() => native.requests.length === 3);
+    releaseSummary.resolve();
+    if (slow) {
+      await retry.promise;
+      releaseRetry.resolve();
+      await settled.promise;
+      assert.ok(resume);
+      assert.ok(!text.includes('Tail answer'), 'native settlement does not unblock the writer');
+      const release = resume; resume = undefined; release();
+    }
+    if (failure) await assert.rejects(running, /The input ended without an answer\./);
+    else {
+      await until(() => text.includes('Tail answer') && text.lastIndexOf('you>') > text.indexOf('Tail answer'));
+      if (scenario === 'retired attachment') {
+        send('/new Target');
+        await until(() => text.includes('Target (current)') && text.lastIndexOf('you>') > text.indexOf('Target (current)'));
+        assert.ok(retired, 'the old attachment has a held native wait view');
+        retired();
+      }
+      send('/quit');
+      await running;
+    }
+    const notice = 'Summarizing older messages before replying.';
+    const tail = failure ? 'error>' : 'Tail answer';
+    assert.ok(text.includes(tail), text);
+    if (failure) {
+      assert.equal(problem?.code, 'Unanswered');
+      assert.match(problem?.message ?? '', /ended without an answer \(model_error\)\.$/);
+    }
+    assert.equal(text.split('Partial').length - 1, 1, text);
+    if (inputTTY && outputTTY && scenario !== 'retired attachment') {
+      assert.ok(text.includes(`Partial\n${notice}\n`), text);
+      assert.equal(text.split(notice).length - 1, 1);
+      assert.ok(text.indexOf(notice) < text.indexOf(tail), text);
+    } else assert.ok(!text.includes(notice), text);
+    const { items } = await storage.scanSubmissions({ conversationId: rootId }, 16, undefined, ctx);
+    assert.equal(items.length, 2);
+    const receipt = items.reduce((latest, item) => item.id > latest.id ? item : latest);
+    assert.equal(receipt.status, failure ? 'unanswered' : 'done');
+    if (failure) assert.equal(receipt.status === 'unanswered' && receipt.reason, 'model_error');
+  });
+}
 
 test('terminal-codemode: shows the committed program, live increments, and result before the reply', { timeout: 10000 }, async t => {
   const next = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
